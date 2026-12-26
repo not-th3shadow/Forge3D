@@ -51,16 +51,19 @@ Windows-path skip message), plus 3/3 real-GPU OpenGL validations with `DISPLAY=:
   llama-server, set `llama_server_url` in Settings to an existing multimodal server, e.g.
   `"llama_server_url": "http://127.0.0.1:8081"`. Verified end-to-end with a Qwen4-35B-A3B
   server answering image questions ("Red" test through the backend's `analyze_images()`).
-- **AI generation (Phase 2)**: `.venv-ai` needs **ROCm** PyTorch (`+cu126` wheels are CUDA-only):
+- **AI generation (Phase 2)**: `.venv-ai` needs **ROCm** PyTorch (`+cu126` wheels are CUDA-only).
+  `scripts/setup_ai_venv.sh` installs torch/torchvision from the ROCm wheel index
+  (override with `FORGE3D_TORCH_INDEX=https://download.pytorch.org/whl/rocm7.0` etc.), then
+  `requirements-ai.txt` and hy3dgen `--no-deps`:
 
   ```bash
-  uv venv --python 3.13 .venv-ai
-  VIRTUAL_ENV=.venv-ai uv pip install torch --index-url https://download.pytorch.org/whl/rocm7.0
-  # then hy3dgen with --no-deps as in setup_ai_venv.ps1
+  ./scripts/setup_ai_venv.sh
   ```
 
-  gfx1201 (RX 9070 XT) is supported by ROCm 7.x; verify `torch.cuda.is_available()` before
-  downloading Hunyuan3D-2mv weights. VRAM budgeting: a 16 GB card running a ~16 GB LLM leaves
+  Verified on gfx1201 (RX 9070 XT) with ROCm 10.2: `torch==2.13.0+rocm7.1`,
+  `torch.cuda.is_available() == True`, capability `(12, 0)`, `AI_ENV_OK` import check passed,
+  and Hunyuan3D-2mv weights (4.59 GiB, sha256 `d36f5881...`) verified under
+  `Models/tencent/Hunyuan3D-2mv/`. VRAM budgeting: a 16 GB card running a ~16 GB LLM leaves
   little headroom — use llama.cpp `--sleep-idle-seconds`, lower `-ngl`, or burst juggling.
 
 ## Non-goals / untouched Windows assumptions

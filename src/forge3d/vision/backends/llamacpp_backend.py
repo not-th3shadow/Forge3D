@@ -226,18 +226,24 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
             log_fh = log_file.open("wb")
 
             n_ctx = int(kwargs.get("context_size", self.context_size))
-            cmd = [
-                str(exe),
-                "-m", str(model_path),
-                "--mmproj", str(mmproj_path),
-                "--host", "127.0.0.1",
-                "--port", str(port),
-                "--api-key", api_key,
-                "-ngl", "99",
-                "-c", str(n_ctx),
-                "--parallel", "1",
-                "--no-webui",
-            ]
+            cmd: list[str] = []
+            if Path(exe).name == "llama":
+                # Unified llama.cpp CLI (b13xxx): server flags live under the `serve` subcommand.
+                cmd.append("serve")
+            cmd.extend(
+                [
+                    str(exe),
+                    "-m", str(model_path),
+                    "--mmproj", str(mmproj_path),
+                    "--host", "127.0.0.1",
+                    "--port", str(port),
+                    "--api-key", api_key,
+                    "-ngl", "99",
+                    "-c", str(n_ctx),
+                    "--parallel", "1",
+                    "--no-webui",
+                ]
+            )
             t0 = time.monotonic()
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
             logger.info("Launching local llama-server on 127.0.0.1:%d for %s", port, entry.model_id)

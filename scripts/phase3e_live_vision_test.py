@@ -54,8 +54,10 @@ def collect_labeled_images(images_dir: Path) -> list[tuple[str, Path]]:
             continue
         stem = p.stem.lower()
         view = next((v for v in _VIEW_KEYS if v in stem), "")
-        label = f"Reference image - {view.upper()}" if view else f"Reference image - {p.stem}"
-        labeled.append((label, p))
+        tail = view.upper() if view else p.stem
+        # The inspection prompt compares clay renders against source references — label each kind.
+        kind = "Clay render" if "render" in stem else "Reference image"
+        labeled.append((f"{kind} - {tail}", p))
     return labeled
 
 

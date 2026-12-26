@@ -83,11 +83,16 @@ def test_collect_labeled_images_detects_views(tmp_path: Path) -> None:
     mod = _load_driver_module()
     (tmp_path / "front_preview_512.png").write_bytes(b"\x89PNG" + b"0")
     (tmp_path / "back_rgba_512.jpg").write_bytes(b"\xff\xd8\xff")
+    (tmp_path / "front_render_512.png").write_bytes(b"\x89PNG" + b"0")
     (tmp_path / "notes.txt").write_text("ignored")
 
     labeled = mod.collect_labeled_images(tmp_path)
-    # Sorted by filename: back_rgba_512.jpg precedes front_preview_512.png
-    assert [lbl for lbl, _ in labeled] == ["Reference image - BACK", "Reference image - FRONT"]
+    # Sorted by filename: back_rgba precedes front_preview precedes front_render; render stems get the clay-render kind.
+    assert [lbl for lbl, _ in labeled] == [
+        "Reference image - BACK",
+        "Reference image - FRONT",
+        "Clay render - FRONT",
+    ]
 
 
 def test_run_pipeline_writes_report(tmp_path: Path) -> None:

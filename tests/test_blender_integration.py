@@ -140,11 +140,12 @@ def test_blender_sculpt_brushes_falloff_deform(tmp_path: Path) -> None:
         assert restored["stats"]["vertex_count"] == stats["vertex_count"]
 
         # Exported sculpt result still loads in Forge3D's MeshLoader.
+        # (glTF export un-splits corners, so vertex counts differ — compare triangles.)
         glb_out = tmp_path / "sculpted.glb"
         bridge.execute_tool("export_glb", {"path": str(glb_out)})
         loaded = load_model_file(glb_out)
         assert not loaded.is_empty
-        assert loaded.stats.vertex_count == stats["vertex_count"]
+        assert loaded.stats.face_count == stats["face_count"]
     finally:
         bridge.disconnect(graceful=True)
         assert bridge.owned_pid is None

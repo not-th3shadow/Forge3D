@@ -542,6 +542,7 @@ def sculpt_draw(
     bm = bmesh.new()
     try:
         bm.from_mesh(obj.data)
+        bm.verts.ensure_lookup_table()
         weights = _sculpt_weights(bm, obj, local_center, radius, vertex_group)
         max_disp = 0.0
         for v in bm.verts:
@@ -592,6 +593,7 @@ def sculpt_grab(
     bm = bmesh.new()
     try:
         bm.from_mesh(obj.data)
+        bm.verts.ensure_lookup_table()
         weights = _sculpt_weights(bm, obj, local_center, radius, vertex_group)
         max_disp = 0.0
         for v in bm.verts:
@@ -626,6 +628,7 @@ def smooth_region(
     bm = bmesh.new()
     try:
         bm.from_mesh(obj.data)
+        bm.verts.ensure_lookup_table()
         weights = _sculpt_weights(bm, obj, local_center, radius, vertex_group)
         if not weights:
             return {

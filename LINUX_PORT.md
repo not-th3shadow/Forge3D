@@ -110,6 +110,12 @@ in ~1.2 s, persisting checkpoints, operation records, and per-iteration inspecti
 non-manifold / boundary findings) — aesthetic bulges still require a VLM-sourced finding in the
 report to be targeted.
 
+Live run on Drake_Test (384k-tri marching-cubes mesh with 1.15M boundary edges, 959k near-duplicate
+verts, floater islands): iteration 1 smoothed real artifacts (Mesh Integrity +3.8, Game Readiness
++20.0), later over-smoothing attempts regressed integrity and were reverted via checkpoint, then
+the region-level stall counter excluded the Global findings and the loop converged on
+`no_actionable_defects` in 4 iterations / ~40 s — no iteration cap burned.
+
 ## Non-goals / untouched Windows assumptions
 
 - `os.name == "nt"` guards elsewhere (CREATE_NO_WINDOW, `os.startfile`, registry) already

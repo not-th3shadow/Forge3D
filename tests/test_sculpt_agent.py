@@ -96,7 +96,7 @@ class _ScriptedAgent(AutonomousSculptAgent):
     def build_geometry_report(self) -> InspectionReport:
         if self._script:
             return self._script.pop(0)
-        return _report([_finding()])
+        return _report([])
 
 
 class FakeBridge:
@@ -182,3 +182,37 @@ def test_loop_cancels_before_first_iteration(tmp_path, scripted_diff) -> None:
     assert result.stopped_reason == "cancelled"
     assert result.iterations == []
     assert bridge.tool_calls == []
+
+
+def test_region_stall_excludes_rotating_finding_ids(tmp_path, monkeypatch) -> None:
+    """Drake_Test pattern: fresh Global finding ids every re-inspection, same region+tool reverting."""
+    monkeypatch.setattr(
+        sa,
+        "evaluate_before_after",
+        lambda before, after, before_label="", after_label="": ReportComparisonDiff(
+            before_report_id=before.report_id,
+            after_report_id=after.report_id,
+            regressions=["mesh integrity: 80.0 → 78.8"],
+        ),
+    )
+    project = ProjectManager.create(tmp_path / "SculptRegionStall", "SculptRegionStallTest")
+    bridge = FakeBridge()
+
+    def rotating_report(n: int) -> InspectionReport:
+        return _report([_finding(fid=f"fnd-rotating-{n}")])
+
+    # Every observe hands out a fresh Global finding id; every modify reverts. Reports are consumed
+    # twice per iteration (before + after), so six entries cover three iterations plus the final empty observe.
+    script = [rotating_report(n) for n in range(1, 7)]
+    agent = _ScriptedAgent(
+        bridge, project, script=script, config=SculptAgentConfig(max_iterations=6, stall_max_attempts=3)
+    )
+
+    result = agent.run()
+
+    # Iterations 1-3 revert on 'Upper torso'; the region counter trips and excludes its findings,
+    # so iteration 4 observes nothing left instead of grinding to max_iterations.
+    assert result.stopped_reason == "no_actionable_defects"
+    assert len(result.iterations) == 3
+    assert all(r.decision == "reverted" for r in result.iterations)
+    assert bridge.restored == ["sculpt_iter_01", "sculpt_iter_02", "sculpt_iter_03"]

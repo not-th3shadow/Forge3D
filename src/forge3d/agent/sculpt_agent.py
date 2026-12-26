@@ -192,6 +192,9 @@ class AutonomousSculptAgent:
         result = SculptAgentResult()
         tracker = CorrectionAttemptTracker(max_attempts_per_target=cfg.stall_max_attempts)
         excluded: set[str] = set()
+        # Region-level stall counters: geometry findings rotate fresh ids every re-inspection, so a
+        # region whose tool keeps reverting must be excluded even while the finding ids keep changing.
+        region_stalls: dict[str, int] = {}
         stopped_reason = "max_iterations_reached"
 
         for i in range(1, max(1, cfg.max_iterations) + 1):
@@ -296,6 +299,21 @@ class AutonomousSculptAgent:
                     f"Iteration {i}: target '{finding.region_label}' stalled after "
                     f"{tracker.attempts.get(finding.id, 0)} attempts; excluding."
                 )
+
+            # Region-level stall: repeated reverts in the same region exclude ALL its findings,
+            # even when every re-inspection hands out a fresh finding id for it.
+            if succeeded and len(diff.improvements) > 0:
+                region_stalls.pop(finding.region_label, None)
+            else:
+                region_stalls[finding.region_label] = region_stalls.get(finding.region_label, 0) + 1
+                if region_stalls[finding.region_label] >= cfg.stall_max_attempts:
+                    for f in before_report.findings:
+                        if f.region_label == finding.region_label:
+                            excluded.add(f.id)
+                    self._status(
+                        f"Iteration {i}: region '{finding.region_label}' stalled after "
+                        f"{region_stalls[finding.region_label]} failed attempts; excluding its findings."
+                    )
 
         result.stopped_reason = stopped_reason
         result.duration_seconds = round(time.monotonic() - t0, 3)

@@ -1,4 +1,4 @@
-"""Dynamic Blender installation detector for Windows (zero hardcoded user paths)."""
+"""Dynamic Blender installation detector for Windows/Linux/macOS (zero hardcoded user paths)."""
 
 from __future__ import annotations
 
@@ -76,6 +76,41 @@ def _search_registry_for_blender() -> list[Path]:
     return found
 
 
+def _search_posix_blender() -> list[tuple[Path, str]]:
+    """Locate Blender installs on Linux/macOS from snap, flatpak, /opt and home layouts."""
+    found: list[tuple[Path, str]] = []
+    home = Path.home()
+
+    # Snap: /snap/blender/<version>/bin/blender (highest version first)
+    for exe in sorted(Path("/snap/blender").glob("*/bin/blender"), reverse=True):
+        found.append((exe, "snap"))
+    if Path("/snap/bin/blender").exists():
+        found.append((Path("/snap/bin/blender"), "snap"))
+
+    # Flatpak: system and per-user deployments
+    flatpak_roots = (
+        Path("/var/lib/flatpak/app/org.blender.Blender/x86_64"),
+        home / ".local/share/flatpak/app/org.blender.Blender/x86_64",
+    )
+    for root in flatpak_roots:
+        if root.exists():
+            for exe in sorted(root.glob("*/files/bin/blender"), reverse=True):
+                found.append((exe, "flatpak"))
+
+    # Manual installs under /opt (e.g. /opt/blender-5.2.3-linux-x64/blender)
+    opt = Path("/opt")
+    if opt.exists():
+        for pattern in ("blender*/blender", "Blender*/blender"):
+            for exe in sorted(opt.glob(pattern)):
+                found.append((exe, "/opt"))
+
+    # Per-user manual installs (~/blender-5.2.3-linux-x64/blender)
+    for exe in sorted(home.glob("blender*/blender"), reverse=True):
+        found.append((exe, "home"))
+
+    return found
+
+
 def detect_blender_installations(custom_path: str = "") -> list[BlenderInstallation]:
     """Detect available Blender executables from custom config, standard dirs, registry, Steam, and PATH."""
     candidates: list[tuple[Path, str]] = []
@@ -119,6 +154,10 @@ def detect_blender_installations(custom_path: str = "") -> list[BlenderInstallat
 
     for reg_exe in _search_registry_for_blender():
         _add(reg_exe, "registry")
+
+    if os.name != "nt":
+        for exe, source in _search_posix_blender():
+            _add(exe, source)
 
     installs: list[BlenderInstallation] = []
     for exe, source in candidates:

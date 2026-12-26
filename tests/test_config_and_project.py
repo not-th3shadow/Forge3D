@@ -39,6 +39,45 @@ def test_settings_atomic_save_and_recovery(tmp_path: Path) -> None:
     assert recovered.gpu_vram_budget_mb == 13000
 
 
+def test_settings_path_normalization(tmp_path: Path, monkeypatch) -> None:
+    """Test ~ expansion and relative path resolution in AppSettings."""
+    from forge3d.config.settings import _normalize_path
+
+    # Test empty string passthrough
+    assert _normalize_path("") == ""
+    assert _normalize_path("   ") == "   "
+
+    # Test absolute path passthrough
+    abs_path = str(tmp_path / "Models")
+    assert _normalize_path(abs_path) == abs_path
+
+    # Test ~ expansion (requires mocking Path.home or testing with real home)
+    home = Path.home()
+    tilde_path = "~/TestModels"
+    expected = str(home / "TestModels")
+    result = _normalize_path(tilde_path)
+    assert result == expected
+
+    # Test relative path resolution against CWD
+    monkeypatch.chdir(tmp_path)
+    rel_path = "RelativeDir"
+    expected_rel = str(tmp_path / "RelativeDir")
+    result = _normalize_path(rel_path)
+    assert result == expected_rel
+
+    # Test AppSettings resolve methods
+    s = AppSettings(
+        default_projects_dir=str(tmp_path / "Projects"),
+        default_export_dir="~/Exports",
+        models_dir="ModelsRel",
+        llama_server_path="/usr/bin/llama-server",
+    )
+    assert s.resolve_projects_dir() == tmp_path / "Projects"
+    assert s.resolve_export_dir() == home / "Exports"
+    assert s.resolve_models_dir() == tmp_path / "ModelsRel"  # CWD is tmp_path
+    assert s.resolve_llama_server_path() == "/usr/bin/llama-server"
+
+
 def test_project_create_open_and_sqlite_records(tmp_path: Path) -> None:
     proj = ProjectManager.create(
         parent_dir=tmp_path,

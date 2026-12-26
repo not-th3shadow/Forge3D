@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -75,6 +76,29 @@ def _worker_python(venv_name: str) -> Path:
     return repo_root / venv_name / "bin" / "python3"
 
 
+def _normalize_path(value: str) -> str:
+    """Normalize a user-configured path string to an absolute path.
+
+    Handles:
+    - ``~`` and ``~user`` expansion (e.g. ``~/Projects/Models``)
+    - Relative paths resolved against the current working directory
+    - Absolute paths passed through unchanged
+
+    Empty strings are returned as-is so callers can detect "unset".
+    """
+    if not value or not value.strip():
+        return value
+    v = value.strip()
+    # Expand ~ to home directory
+    if v.startswith("~"):
+        v = os.path.expanduser(v)
+    p = Path(v)
+    # If still relative, resolve against CWD (or repo root when launched from there)
+    if not p.is_absolute():
+        return str(Path.cwd() / p)
+    return str(p)
+
+
 class AppSettings(BaseModel):
     """User-configurable desktop application settings."""
 
@@ -105,14 +129,32 @@ class AppSettings(BaseModel):
     def resolve_ai_worker_python(self) -> Path:
         """Return configured AI worker python executable or default <repo>/.venv-ai interpreter."""
         if self.ai_worker_python.strip():
-            return Path(self.ai_worker_python.strip())
+            return Path(_normalize_path(self.ai_worker_python))
         return _worker_python(".venv-ai")
 
     def resolve_vision_worker_python(self) -> Path:
         """Return configured vision worker python executable or default <repo>/.venv-vision interpreter."""
         if self.vision_worker_python.strip():
-            return Path(self.vision_worker_python.strip())
+            return Path(_normalize_path(self.vision_worker_python))
         return _worker_python(".venv-vision")
+
+    def resolve_projects_dir(self) -> Path:
+        """Return the default projects directory as an absolute path."""
+        return Path(_normalize_path(self.default_projects_dir))
+
+    def resolve_export_dir(self) -> Path:
+        """Return the default export directory as an absolute path."""
+        return Path(_normalize_path(self.default_export_dir))
+
+    def resolve_models_dir(self) -> Path:
+        """Return the model catalog directory as an absolute path."""
+        return Path(_normalize_path(self.models_dir))
+
+    def resolve_llama_server_path(self) -> str:
+        """Return the llama-server executable path (normalized or empty for auto-detect)."""
+        if not self.llama_server_path.strip():
+            return ""
+        return _normalize_path(self.llama_server_path)
 
     def add_recent_project(self, project_dir: str, limit: int = 12) -> None:
         norm = str(Path(project_dir).resolve())

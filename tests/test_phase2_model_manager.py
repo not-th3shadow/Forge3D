@@ -184,3 +184,38 @@ def test_installed_hunyuan3d_2mv_and_strict_offline() -> None:
         assert guard["blocked"] is True
     finally:
         backend.shutdown()
+
+
+def test_list_installed_vision_models_backend_filter(tmp_path: Path) -> None:
+    """Vision entries must be narrowable by backend so each backend only receives loadable entries."""
+    svc = ModelManagerService(tmp_path)
+    def _vision_entry(model_id: str, backend_id: str) -> LocalModelEntry:
+        return LocalModelEntry(
+            model_id=model_id,
+            display_name=model_id,
+            provider="Qwen",
+            repository="Qwen/Qwen3-VL",
+            supported_views=["front", "back", "left", "right"],
+            estimated_download_gb=9.0,
+            estimated_vram_gb=10.0,
+            license_name="MIT",
+            license_notes="",
+            windows_compatibility="Supported",
+            relative_subdir=f"Qwen/{model_id}",
+            model_role="vision",
+            backend_id=backend_id,
+            installed=True,
+        )
+
+    llama_entry = _vision_entry("qwen3-vl-8b-gguf-q8", "llamacpp_local")
+    tf_entry = _vision_entry("qwen3-vl-4b-bf16", "transformers_vision_local")
+    svc.list_vision_models = lambda gpu_vram_gb=16.0: [llama_entry, tf_entry]  # type: ignore[method-assign]
+
+    all_inst = svc.list_installed_vision_models()
+    assert {m.model_id for m in all_inst} == {"qwen3-vl-8b-gguf-q8", "qwen3-vl-4b-bf16"}
+
+    llama_only = svc.list_installed_vision_models(backend_id="llamacpp_local")
+    assert [m.model_id for m in llama_only] == ["qwen3-vl-8b-gguf-q8"]
+
+    tf_only = svc.list_installed_vision_models(backend_id="transformers_vision_local")
+    assert [m.model_id for m in tf_only] == ["qwen3-vl-4b-bf16"]

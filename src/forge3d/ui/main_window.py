@@ -702,7 +702,7 @@ class MainWindow(QMainWindow):
         if vis_entry is not None and not vis_entry.installed:
             vis_entry = None
         if vis_entry is None:
-            inst = svc.list_installed_vision_models()
+            inst = svc.list_installed_vision_models(backend_id=self.vision_backend.backend_id)
             vis_entry = inst[0] if inst else None
 
         cache_root = (

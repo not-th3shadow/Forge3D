@@ -47,8 +47,18 @@ class ModelManagerService:
     def list_vision_models(self, gpu_vram_gb: float = 16.0) -> list[LocalModelEntry]:
         return [m for m in self.list_models(gpu_vram_gb=gpu_vram_gb) if m.model_role == "vision"]
 
-    def list_installed_vision_models(self, gpu_vram_gb: float = 16.0) -> list[LocalModelEntry]:
-        return [m for m in self.list_vision_models(gpu_vram_gb=gpu_vram_gb) if m.installed]
+    def list_installed_vision_models(
+        self, gpu_vram_gb: float = 16.0, backend_id: str | None = None
+    ) -> list[LocalModelEntry]:
+        """Installed vision entries, optionally narrowed to a single backend.
+
+        ``backend_id`` matches ``LocalModelEntry.backend_id`` (e.g. ``llamacpp_local`` or
+        ``transformers_vision_local``) so each vision backend only receives entries it can load.
+        """
+        entries = [m for m in self.list_vision_models(gpu_vram_gb=gpu_vram_gb) if m.installed]
+        if backend_id:
+            entries = [m for m in entries if m.backend_id == backend_id]
+        return entries
 
     def build_download_plan(self, model_id: str) -> DownloadPlan:
         entry = self.get_model(model_id)

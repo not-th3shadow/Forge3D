@@ -24,6 +24,9 @@ Verified on: CachyOS (kernel 6.x, Wayland), Blender 5.3.1, CPython 3.13.18 via u
 | 11 | `vision/backends/llamacpp_backend.py`, `config/settings.py`, `ui/pages/settings_page.py` | Attach-mode API key (`llama_server_api_key` setting → Bearer auth on health probe + chat completions) plus a best-effort `/v1/models` served-model cross-check that warns when the external server runs a different GGUF. |
 | 12 | `ui/pages/settings_page.py` | Platform-aware llama-server label/placeholder (Windows `llama-server.exe` hint vs POSIX unified `llama` CLI on PATH). |
 | 13 | `scripts/phase3e_live_vision_test.py` | Headless Phase 3E benchmark driver: load a GGUF vision model and run one full inspection pass over reference views, with a JSON timing report. |
+| 14 | `blender_addon/forge3d_bridge/geometry_ops.py`, `tool_executor.py`, `tools/registry.py` | **Phase 4 headless sculpt brushes**: falloff-weighted `sculpt_draw` (normal / toward-/away-from-center displacement), `sculpt_grab` (weighted region translation), and `smooth_region` (falloff Laplacian smoothing) in pure bpy/bmesh/mathutils with optional vertex-group region locking; registered as active tools with real Pydantic param models. |
+| 15 | `src/forge3d/agent/sculpt_agent.py` | **Phase 4 autonomous sculpt agent**: checkpoint-guarded Observe→Plan→Checkpoint→Modify→Evaluate→Accept/Revert loop over a `BlenderBridge`, deterministic geometry-only evaluation reports, regression protection, stall exclusion via `CorrectionAttemptTracker`; Qt-free and headless-usable. |
+| 16 | `scripts/phase4_sculpt_agent.py` | Headless Phase 4 driver: launches Forge3D-owned background Blender, imports the target mesh, runs the agent with tunables, exports the corrected GLB + JSON run summary. Plus a `-m blender` integration check for the sculpt brushes. |
 
 ## Setup (Linux)
 
@@ -79,6 +82,26 @@ with `DISPLAY=:0`.
   and Hunyuan3D-2mv weights (4.59 GiB, sha256 `d36f5881...`) verified under
   `Models/tencent/Hunyuan3D-2mv/`. VRAM budgeting: a 16 GB card running a ~16 GB LLM leaves
   little headroom — use llama.cpp `--sleep-idle-seconds`, lower `-ngl`, or burst juggling.
+
+## Phase 4 — autonomous sculpting (headless)
+
+The agent loop needs no GUI and no VLM: evaluation is deterministic geometry inspection only.
+
+```bash
+# live run against a project + mesh (Blender launched headlessly by the driver)
+.venv/bin/python scripts/phase4_sculpt_agent.py \
+    --project ~/Projects/Forge3D/Drake_Test \
+    --mesh ~/Projects/Forge3D/Drake_Test/meshes/generated_raw/<mesh>.glb \
+    --max-iterations 6
+```
+
+- Every modification is guarded by a project checkpoint (`sculpt_iter_NN`); regressions revert.
+- Tool planning maps finding focus bounds → region bounds → mesh bounds into Blender-local
+  coordinates (glTF Y-up → Blender Z-up via `gltf_to_blender`).
+- Unit tests: `tests/test_sculpt_agent.py` (planner mapping + scripted loop logic with a fake
+  bridge) and `tests/test_tool_registry.py`; real-Blender check: `-m blender` integration test.
+- Run summary lands at `/tmp/opencode/phase4_sculpt_report.json`; corrected mesh exports to
+  `<project>/meshes/sculpt_agent_final.glb`.
 
 ## Non-goals / untouched Windows assumptions
 

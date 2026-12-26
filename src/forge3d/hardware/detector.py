@@ -84,6 +84,66 @@ def query_nvidia_gpu() -> dict[str, Any] | None:
     return parsed
 
 
+def _amd_product_name(dev: Path) -> str:
+    """Best-effort marketing name for an AMD GPU (rocm-smi, then PCI id fallback)."""
+    smi = shutil.which("rocm-smi")
+    if smi:
+        out = _run_text([smi, "--showproductname"], timeout=4.0)
+        match = re.search(r"GPU card:\s*(.+)", out)
+        if match:
+            return match.group(1).strip()
+    pci_id = ""
+    uevent = dev / "uevent"
+    try:
+        for line in uevent.read_text().splitlines():
+            if line.startswith("PCI_ID="):
+                pci_id = line.split("=", 1)[1].strip()
+                break
+    except OSError:
+        pass
+    return f"AMD GPU (PCI:{pci_id})" if pci_id else "AMD GPU"
+
+
+def query_amd_gpu() -> dict[str, Any] | None:
+    """Query first AMD/ROCm GPU via amdgpu sysfs VRAM counters; returns None if unavailable."""
+    drm_root = Path("/sys/class/drm")
+    if not drm_root.exists():
+        return None
+    for card in sorted(drm_root.glob("card[0-9]*")):
+        dev = card / "device"
+        total_file = dev / "mem_info_vram_total"
+        used_file = dev / "mem_info_vram_used"
+        if not (total_file.exists() and used_file.exists()):
+            continue
+        try:
+            total_mb = int(total_file.read_text()) // (1024 * 1024)
+            used_mb = int(used_file.read_text()) // (1024 * 1024)
+        except (OSError, ValueError):
+            continue
+        if total_mb <= 0:
+            continue
+        driver_version = ""
+        try:
+            driver_version = Path("/sys/module/amdgpu/version").read_text().strip()
+        except OSError:
+            pass
+        if not driver_version:
+            try:
+                driver_version = (dev / "vbios_version").read_text().strip()
+            except OSError:
+                pass
+        return {
+            "vendor": "amd",
+            "name": _amd_product_name(dev),
+            "driver_version": driver_version,
+            "memory_total_mb": float(total_mb),
+            "memory_used_mb": float(used_mb),
+            "memory_free_mb": float(max(total_mb - used_mb, 0)),
+            "temperature_c": None,
+        }
+    return None
+
+
 def find_git_executable() -> str:
     """Locate git on PATH or inside GitHub Desktop / Program Files."""
     on_path = shutil.which("git")
@@ -174,7 +234,7 @@ class EnvironmentReport:
                 f"Driver: {g.get('driver_version', '')} | CUDA Driver: {g.get('cuda_driver_version', '')}"
             )
         else:
-            lines.append("GPU:          NVIDIA GPU not detected (nvidia-smi unavailable)")
+            lines.append("GPU:          No GPU VRAM telemetry (nvidia-smi / sysfs unavailable)")
         lines.extend(
             [
                 f"Python:       {self.python_version} ({self.python_executable})",
@@ -211,6 +271,15 @@ def _get_cpu_name() -> str:
             if name:
                 return str(name).strip()
         except Exception:
+            pass
+    else:
+        # Linux/macOS: platform.processor() is empty; read /proc/cpuinfo on Linux.
+        try:
+            proc_file = Path("/proc/cpuinfo")
+            for line in proc_file.read_text().splitlines():
+                if line.lower().startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+        except OSError:
             pass
     return platform.processor() or "Unknown CPU"
 
@@ -249,7 +318,7 @@ def detect_environment() -> EnvironmentReport:
         ram_total_gb=round(vm.total / (1024**3), 2),
         ram_available_gb=round(vm.available / (1024**3), 2),
         disks=disks,
-        gpu=query_nvidia_gpu(),
+        gpu=query_nvidia_gpu() or query_amd_gpu(),
         python_executable=os.path.abspath(__import__("sys").executable),
         python_version=platform.python_version(),
         git_executable=find_git_executable(),

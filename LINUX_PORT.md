@@ -18,6 +18,12 @@ Verified on: CachyOS (kernel 6.x, Wayland), Blender 5.3.1, CPython 3.13.18 via u
 | 5 | `scripts/setup_venv.sh`, `launch_forge3d.sh` | POSIX counterparts of `setup_venv.ps1` / `launch_forge3d.ps1`. Prefers uv-managed CPython 3.13 (distros like Arch have no `python3.13` package), falls back to system 3.12/3.11. |
 | 6 | `scripts/setup_ai_venv.sh` | ROCm AI worker venv setup: torch/torchvision from ROCm wheel index (`FORGE3D_TORCH_INDEX` override), hy3dgen `--no-deps`, offline guards, verified Phase 2 generation on gfx1201. |
 | 7 | `LINUX_PORT.md` | This document. |
+| 8 | `vision/backends/llamacpp_backend.py` | Unified llama.cpp CLI support: spawn argv inserts `serve` directly after the executable (`llama serve -m ...`), and `exe_candidate_names()` probes both `llama-server` and `llama` on PATH. |
+| 9 | `ui/main_window.py` | Wire vision backend + project/export/models dirs through the new `resolve_*` accessors so `~`-relative settings work end-to-end in the GUI. |
+| 10 | `models/manager.py` | `list_installed_vision_models(backend_id=...)` filter — each vision backend only receives catalog entries it can actually load (llamacpp vs transformers). |
+| 11 | `vision/backends/llamacpp_backend.py`, `config/settings.py`, `ui/pages/settings_page.py` | Attach-mode API key (`llama_server_api_key` setting → Bearer auth on health probe + chat completions) plus a best-effort `/v1/models` served-model cross-check that warns when the external server runs a different GGUF. |
+| 12 | `ui/pages/settings_page.py` | Platform-aware llama-server label/placeholder (Windows `llama-server.exe` hint vs POSIX unified `llama` CLI on PATH). |
+| 13 | `scripts/phase3e_live_vision_test.py` | Headless Phase 3E benchmark driver: load a GGUF vision model and run one full inspection pass over reference views, with a JSON timing report. |
 
 ## Setup (Linux)
 
@@ -41,8 +47,9 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest   # UI smoke without a disp
 .venv/bin/python -m pytest -v tests/test_gl_desktop_validation.py  # real-GPU OpenGL (DISPLAY=:0)
 ```
 
-Result on the reference box: **45 passed, 3 skipped** (skips = optional `.venv-ai` weights and
-Windows-path skip message), plus 3/3 real-GPU OpenGL validations with `DISPLAY=:0`.
+Result on the reference box: **47 passed** in the fast unit selection (`-m "not blender and not ui"`,
+9 deselected), plus offscreen UI smoke (3 passed, 1 skipped) and 3/3 real-GPU OpenGL validations
+with `DISPLAY=:0`.
 
 ## AMD / ROCm notes
 
@@ -52,6 +59,12 @@ Windows-path skip message), plus 3/3 real-GPU OpenGL validations with `DISPLAY=:
   llama-server, set `llama_server_url` in Settings to an existing multimodal server, e.g.
   `"llama_server_url": "http://127.0.0.1:8081"`. Verified end-to-end with a Qwen4-35B-A3B
   server answering image questions ("Red" test through the backend's `analyze_images()`).
+- **Headless benchmark**: `scripts/phase3e_live_vision_test.py` runs one full inspection pass
+  without the GUI (spawn or attach per Settings; `FORGE3D_VISION_API_KEY` for attach auth):
+
+  ```bash
+  .venv/bin/python scripts/phase3e_live_vision_test.py --images <references-dir> [--force-spawn]
+  ```
 - **AI generation (Phase 2)**: `.venv-ai` needs **ROCm** PyTorch (`+cu126` wheels are CUDA-only).
   `scripts/setup_ai_venv.sh` installs torch/torchvision from the ROCm wheel index
   (override with `FORGE3D_TORCH_INDEX=https://download.pytorch.org/whl/rocm7.0` etc.), then

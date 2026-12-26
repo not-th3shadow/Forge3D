@@ -90,3 +90,62 @@ def test_blender_ipc_potion_bottle_checkpoints_and_exports(tmp_path: Path) -> No
         bridge.disconnect(graceful=True)
         assert bridge.owned_pid is None
         proj.close()
+
+
+@pytest.mark.blender
+def test_blender_sculpt_brushes_falloff_deform(tmp_path: Path) -> None:
+    """Phase 4 headless sculpt brushes deform a dense mesh with falloff weights and checkpoint cleanly."""
+    import trimesh
+
+    installs = detect_blender_installations()
+    assert installs, "Blender installation is required for integration test."
+    exe = installs[0].executable
+
+    # Dense UV sphere as the sculpt target (no GUI brush context needed).
+    sphere_path = tmp_path / "sphere.glb"
+    trimesh.creation.icosphere(subdivisions=3, radius=1.0).export(sphere_path)
+
+    proj = ProjectManager.create(tmp_path, "SculptBrushIntegration")
+    bridge = BlenderBridge()
+    try:
+        bridge.launch_and_connect(exe, mode=BlenderMode.BACKGROUND, startup_timeout=30.0)
+
+        imp = bridge.execute_tool("import_model", {"path": str(sphere_path)})
+        assert imp["stats"]["vertex_count"] > 100
+
+        # Draw brush at the top pole: falloff-weighted normal displacement.
+        draw = bridge.execute_tool(
+            "sculpt_draw", {"center": [0.0, 0.0, 1.0], "radius": 0.5, "strength": 0.5}
+        )
+        assert draw["affected_vertices"] > 0
+        assert draw["max_displacement"] > 0.0
+
+        # Grab brush on the -Y side: weighted region translation.
+        grab = bridge.execute_tool(
+            "sculpt_grab",
+            {"center": [0.0, -1.0, 0.0], "radius": 0.6, "offset": [0.0, -0.05, 0.0]},
+        )
+        assert grab["affected_vertices"] > 0
+
+        # Laplacian smoothing inside the bulged region keeps the mesh healthy.
+        smooth = bridge.execute_tool(
+            "smooth_region", {"center": [0.0, 0.0, 1.0], "radius": 0.5}
+        )
+        assert smooth["affected_vertices"] > 0
+
+        # Checkpoint round-trip: sculpting preserves topology (vertex count invariant).
+        chk = bridge.save_checkpoint(proj, "post_sculpt", step_name="sculpt")
+        restored = bridge.restore_checkpoint(chk, proj)
+        stats = bridge.execute_tool("inspect_mesh")
+        assert restored["stats"]["vertex_count"] == stats["vertex_count"]
+
+        # Exported sculpt result still loads in Forge3D's MeshLoader.
+        glb_out = tmp_path / "sculpted.glb"
+        bridge.execute_tool("export_glb", {"path": str(glb_out)})
+        loaded = load_model_file(glb_out)
+        assert not loaded.is_empty
+        assert loaded.stats.vertex_count == stats["vertex_count"]
+    finally:
+        bridge.disconnect(graceful=True)
+        assert bridge.owned_pid is None
+        proj.close()

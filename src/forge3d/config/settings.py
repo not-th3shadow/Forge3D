@@ -95,6 +95,7 @@ class AppSettings(BaseModel):
     default_vision_model: str = Field(default="qwen3-vl-8b-gguf-q8")
     auto_unload_vision_model: bool = Field(default=False)
     llama_server_path: str = Field(default="")
+    llama_server_url: str = Field(default="")
     vision_worker_python: str = Field(default="")
     auto_checkpoint_steps: bool = Field(default=True)
     window_geometry_b64: str = Field(default="")

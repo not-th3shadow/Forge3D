@@ -153,7 +153,10 @@ class MainWindow(QMainWindow):
         self.vision_backend = (
             TransformersVisionBackend(self.settings.resolve_vision_worker_python())
             if self.settings.vision_backend_type == "transformers_vision_local"
-            else LlamaCppVisionBackend(server_executable=self.settings.llama_server_path)
+            else LlamaCppVisionBackend(
+            server_executable=self.settings.llama_server_path,
+            endpoint_url=self.settings.llama_server_url,
+        )
         )
         self.vision_inspector = VisionInspector(self.vision_backend)
         self.gpu_manager = GpuResourceManager(

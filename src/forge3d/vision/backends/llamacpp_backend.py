@@ -8,6 +8,7 @@ import logging
 import mimetypes
 import os
 import secrets
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -36,6 +37,21 @@ def _find_free_loopback_port() -> int:
         return int(s.getsockname()[1])
 
 
+def _normalize_endpoint_url(url: str) -> str:
+    """Normalize an attach-mode endpoint URL (scheme default http://, no trailing slash)."""
+    cleaned = url.strip().rstrip("/")
+    if not cleaned:
+        return ""
+    if "://" not in cleaned:
+        cleaned = f"http://{cleaned}"
+    return cleaned
+
+
+def exe_name_hint() -> str:
+    """Platform-specific llama-server executable name."""
+    return "llama-server.exe" if os.name == "nt" else "llama-server"
+
+
 def _encode_image_data_uri(path: Path) -> str:
     mime, _ = mimetypes.guess_type(str(path))
     if not mime:
@@ -62,14 +78,28 @@ def build_multimodal_messages(
 
 
 class LlamaCppVisionBackend(VisionBackendAdapter):
-    """Supervises a Forge3D-owned local llama-server.exe process for Qwen3-VL GGUF inference."""
+    """Supervises a Forge3D-owned local llama-server process for GGUF vision inference.
+
+    When ``endpoint_url`` is provided (e.g. ``http://127.0.0.1:8081``), the backend runs in
+    *attach mode*: it talks to an already-running OpenAI-compatible server instead of spawning
+    and supervising its own process. Attach mode skips binary resolution, mmproj validation and
+    process lifecycle management entirely.
+    """
 
     backend_id = "llamacpp_local"
     display_name = "llama.cpp Local Server (CUDA GGUF)"
 
-    def __init__(self, server_executable: str | Path = "", context_size: int = 16384) -> None:
+    def __init__(
+        self,
+        server_executable: str | Path = "",
+        context_size: int = 16384,
+        endpoint_url: str = "",
+    ) -> None:
         self.server_executable = str(server_executable or "")
         self.context_size = int(context_size)
+        self._endpoint_url = _normalize_endpoint_url(endpoint_url)
+        self._attach_probe_ok = False
+        self._attach_probe_until = 0.0
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._owned_pid: int | None = None
@@ -85,24 +115,47 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
             p = Path(self.server_executable)
             if p.exists():
                 return p
+        exe_name = exe_name_hint()
         candidates: list[Path] = []
         if models_dir is not None:
-            candidates.append(models_dir / "runtime" / "llama_cpp_bin" / "llama-server.exe")
+            candidates.append(models_dir / "runtime" / "llama_cpp_bin" / exe_name)
         repo_root = Path(__file__).resolve().parents[4]
-        candidates.append(repo_root / "llama_cpp_bin" / "llama-server.exe")
+        candidates.append(repo_root / "llama_cpp_bin" / exe_name)
         for c in candidates:
             if c.exists():
                 return c
+        if os.name != "nt":
+            on_path = shutil.which(exe_name)
+            if on_path:
+                return Path(on_path)
         return None
 
     def is_running(self) -> bool:
         if self._proc is None:
+            if self._endpoint_url:
+                return self._probe_attached()
             return False
         if self._proc.poll() is not None:
             self._owned_pid = None
             self._loaded_model = ""
             return False
         return True
+
+    def _probe_attached(self) -> bool:
+        """Cached /health probe against an externally managed llama-server endpoint."""
+        now = time.monotonic()
+        if now < self._attach_probe_until:
+            return self._attach_probe_ok
+        ok = False
+        try:
+            req = urllib.request.Request(f"{self._endpoint_url}/health")
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                ok = resp.status == 200
+        except Exception:
+            ok = False
+        self._attach_probe_ok = ok
+        self._attach_probe_until = now + 2.0
+        return ok
 
     def env_info(self) -> dict[str, Any]:
         exe = self._resolve_server_exe()
@@ -114,6 +167,8 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
             "pid": self._owned_pid,
             "loaded_model_id": self.loaded_model_id(),
             "context_size": self.context_size,
+            "attach_mode": bool(self._endpoint_url),
+            "attach_endpoint": self._endpoint_url,
         }
 
     def is_model_loaded(self, model_id: str | None = None) -> bool:
@@ -125,10 +180,22 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
         return self._loaded_model if self.is_running() else ""
 
     def load_model(self, entry: LocalModelEntry, models_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        if self._endpoint_url:
+            # Attach mode: the external server already owns its model; just verify reachability.
+            if not self._probe_attached():
+                raise RuntimeError(
+                    f"Attach endpoint unreachable at {self._endpoint_url}/health. "
+                    "Start the llama-server (or set 'llama_server_url' in Settings)."
+                )
+            with self._lock:
+                already = self.is_model_loaded(entry.model_id)
+                self._loaded_model = entry.model_id
+            return {"already_loaded": already, "model_id": entry.model_id, "load_seconds": 0.0}
+
         exe = self._resolve_server_exe(models_dir)
         if exe is None:
             raise FileNotFoundError(
-                "llama-server.exe not found. Install the llama.cpp Windows CUDA runtime in Model Manager "
+                f"{exe_name_hint()} not found. Install the llama.cpp runtime in Model Manager "
                 "or configure 'llama_server_path' in Settings."
             )
 
@@ -264,15 +331,16 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
         if self._cancel_flag.is_set() or (cancel_event and cancel_event.is_set()):
             raise VisionCancelledError("Vision inference cancelled.")
 
-        url = f"http://127.0.0.1:{self._port}/v1/chat/completions"
+        base = self._endpoint_url or f"http://127.0.0.1:{self._port}"
+        url = f"{base}/v1/chat/completions"
         data = json.dumps(body).encode("utf-8")
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
         req = urllib.request.Request(
             url,
             data=data,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self._api_key}",
-            },
+            headers=headers,
             method="POST",
         )
         # Execute request in a thread so cancellation stops promptly without hanging

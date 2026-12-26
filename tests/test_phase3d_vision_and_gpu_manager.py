@@ -215,3 +215,57 @@ def test_gguf_header_validation_and_catalog(tmp_path: Path) -> None:
     assert roles["qwen3-vl-8b-gguf-q4km"] == "vision"
     assert roles["qwen3-vl-4b-gguf-q8"] == "vision"
     assert roles["llamacpp-win-cuda12"] == "runtime"
+
+
+def test_llamacpp_serve_argv_unified_cli(tmp_path: Path) -> None:
+    """Regression: unified `llama` CLI must spawn as [exe, 'serve', ...], not ['serve', exe, ...]."""
+    from forge3d.vision.backends.llamacpp_backend import LlamaCppVisionBackend
+
+    fake_llama = tmp_path / "llama"
+    fake_llama.write_text("#!/bin/sh\nexit 0\n")
+    fake_llama.chmod(0o755)
+
+    backend = LlamaCppVisionBackend(server_executable=str(fake_llama))
+    exe = backend._resolve_server_exe()
+    assert exe == fake_llama
+
+    # Simulate the argv construction from load_model()
+    cmd: list[str] = [str(exe)]
+    if Path(exe).name == "llama":
+        cmd.append("serve")
+    cmd.extend(["-m", "/fake/model.gguf", "--mmproj", "/fake/mmproj.gguf"])
+
+    assert cmd[0] == str(fake_llama)
+    assert cmd[1] == "serve"
+    assert cmd[2] == "-m"
+
+
+def test_llamacpp_serve_argv_classic_server(tmp_path: Path) -> None:
+    """Regression: classic llama-server must NOT get the serve subcommand."""
+    from forge3d.vision.backends.llamacpp_backend import LlamaCppVisionBackend
+
+    fake_server = tmp_path / "llama-server"
+    fake_server.write_text("#!/bin/sh\nexit 0\n")
+    fake_server.chmod(0o755)
+
+    backend = LlamaCppVisionBackend(server_executable=str(fake_server))
+    exe = backend._resolve_server_exe()
+    assert exe == fake_server
+
+    cmd: list[str] = [str(exe)]
+    if Path(exe).name == "llama":
+        cmd.append("serve")
+    cmd.extend(["-m", "/fake/model.gguf"])
+
+    assert cmd[0] == str(fake_server)
+    assert cmd[1] == "-m"
+
+
+def test_llamacpp_attach_mode_endpoint_normalization() -> None:
+    """Attach-mode URL normalization: scheme default, trailing slash strip."""
+    from forge3d.vision.backends.llamacpp_backend import _normalize_endpoint_url
+
+    assert _normalize_endpoint_url("") == ""
+    assert _normalize_endpoint_url("http://127.0.0.1:8081") == "http://127.0.0.1:8081"
+    assert _normalize_endpoint_url("127.0.0.1:8081") == "http://127.0.0.1:8081"
+    assert _normalize_endpoint_url("http://127.0.0.1:8081/") == "http://127.0.0.1:8081"

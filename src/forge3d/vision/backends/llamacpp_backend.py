@@ -52,6 +52,13 @@ def exe_name_hint() -> str:
     return "llama-server.exe" if os.name == "nt" else "llama-server"
 
 
+def exe_candidate_names() -> list[str]:
+    """Executable names to probe on PATH, classic llama-server first, unified CLI second."""
+    if os.name == "nt":
+        return ["llama-server.exe", "llama.exe"]
+    return ["llama-server", "llama"]
+
+
 def _encode_image_data_uri(path: Path) -> str:
     mime, _ = mimetypes.guess_type(str(path))
     if not mime:
@@ -115,19 +122,22 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
             p = Path(self.server_executable)
             if p.exists():
                 return p
-        exe_name = exe_name_hint()
+        names = exe_candidate_names()
         candidates: list[Path] = []
         if models_dir is not None:
-            candidates.append(models_dir / "runtime" / "llama_cpp_bin" / exe_name)
+            for name in names:
+                candidates.append(models_dir / "runtime" / "llama_cpp_bin" / name)
         repo_root = Path(__file__).resolve().parents[4]
-        candidates.append(repo_root / "llama_cpp_bin" / exe_name)
+        for name in names:
+            candidates.append(repo_root / "llama_cpp_bin" / name)
         for c in candidates:
             if c.exists():
                 return c
         if os.name != "nt":
-            on_path = shutil.which(exe_name)
-            if on_path:
-                return Path(on_path)
+            for name in names:
+                on_path = shutil.which(name)
+                if on_path:
+                    return Path(on_path)
         return None
 
     def is_running(self) -> bool:
@@ -226,13 +236,12 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
             log_fh = log_file.open("wb")
 
             n_ctx = int(kwargs.get("context_size", self.context_size))
-            cmd: list[str] = []
+            cmd: list[str] = [str(exe)]
             if Path(exe).name == "llama":
                 # Unified llama.cpp CLI (b13xxx): server flags live under the `serve` subcommand.
                 cmd.append("serve")
             cmd.extend(
                 [
-                    str(exe),
                     "-m", str(model_path),
                     "--mmproj", str(mmproj_path),
                     "--host", "127.0.0.1",

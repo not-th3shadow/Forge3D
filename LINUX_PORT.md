@@ -1,0 +1,71 @@
+# Linux Port — Forge3D on Linux/macOS (AMD-friendly)
+
+Documents the platform-support patch set that makes Forge3D run on **CachyOS/Arch Linux**
+(AMD RX 9070 XT, gfx1201) while keeping every change upstreamable for Windows.
+
+Verified on: CachyOS (kernel 6.x, Wayland), Blender 5.3.1, CPython 3.13.18 via uv.
+
+---
+
+## Patch set (one commit each)
+
+| # | Area | Change |
+| - | ---- | ------ |
+| 1 | `config/settings.py` | Default projects/export/models dirs resolve via `os.name` instead of hardcoded `H:\` paths; `resolve_ai_worker_python()` / `resolve_vision_worker_python()` pick `Scripts/python.exe` (Windows) or `bin/python3` (POSIX). New optional `llama_server_url` setting. |
+| 2 | `blender/detector.py` | `_search_posix_blender()` detects Blender from snap (`/snap/blender`), system + per-user flatpak deployments, `/opt/blender*/`, and `~/blender*/`. Windows registry/Steam paths untouched. |
+| 3 | `hardware/detector.py` | `query_amd_gpu()` reads amdgpu sysfs VRAM counters (`/sys/class/drm/card*/device/mem_info_vram_total|used`) with rocm-smi product-name lookup and PCI-id fallback; `detect_environment()` falls back to it when `nvidia-smi` is absent; CPU name read from `/proc/cpuinfo` on Linux. |
+| 4 | `vision/backends/llamacpp_backend.py` | **Attach mode**: `LlamaCppVisionBackend(endpoint_url=...)` talks to an already-running OpenAI-compatible llama-server instead of spawning its own process (`/health` probe cached 2 s; `load_model()` only verifies reachability). `_resolve_server_exe()` looks for `llama-server` (not `.exe`) on POSIX and falls back to `PATH`. |
+| 5 | `scripts/setup_venv.sh`, `launch_forge3d.sh` | POSIX counterparts of `setup_venv.ps1` / `launch_forge3d.ps1`. Prefers uv-managed CPython 3.13 (distros like Arch have no `python3.13` package), falls back to system 3.12/3.11. |
+| 6 | `LINUX_PORT.md` | This document. |
+
+## Setup (Linux)
+
+```bash
+# one-time: uv + Blender from your distro
+sudo pacman -S uv blender        # or apt/dnf equivalents
+
+./scripts/setup_venv.sh          # creates .venv, installs -e ".[dev]"
+./launch_forge3d.sh              # launches the desktop app
+```
+
+Settings live in `~/.forge3d/settings.json` (no `%APPDATA%`; the existing
+`get_app_data_dir()` fallback already handles this). Point `blender_executable` at
+`/usr/bin/blender` or leave it empty — detection finds it via `PATH`.
+
+## Tests
+
+```bash
+.venv/bin/python -m pytest -v                          # unit + UI (offscreen) + Blender integration
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest   # UI smoke without a display
+.venv/bin/python -m pytest -v tests/test_gl_desktop_validation.py  # real-GPU OpenGL (DISPLAY=:0)
+```
+
+Result on the reference box: **45 passed, 3 skipped** (skips = optional `.venv-ai` weights and
+Windows-path skip message), plus 3/3 real-GPU OpenGL validations with `DISPLAY=:0`.
+
+## AMD / ROCm notes
+
+- **Desktop app**: fully platform-neutral (PySide6 + PyOpenGL) — no GPU-vendor code paths.
+- **VRAM telemetry**: sysfs counters work on any amdgpu driver; `nvidia-smi` is optional.
+- **Vision (Phase 3E)**: instead of downloading Qwen3-VL-8B + spawning a dedicated
+  llama-server, set `llama_server_url` in Settings to an existing multimodal server, e.g.
+  `"llama_server_url": "http://127.0.0.1:8081"`. Verified end-to-end with a Qwen4-35B-A3B
+  server answering image questions ("Red" test through the backend's `analyze_images()`).
+- **AI generation (Phase 2)**: `.venv-ai` needs **ROCm** PyTorch (`+cu126` wheels are CUDA-only):
+
+  ```bash
+  uv venv --python 3.13 .venv-ai
+  VIRTUAL_ENV=.venv-ai uv pip install torch --index-url https://download.pytorch.org/whl/rocm7.0
+  # then hy3dgen with --no-deps as in setup_ai_venv.ps1
+  ```
+
+  gfx1201 (RX 9070 XT) is supported by ROCm 7.x; verify `torch.cuda.is_available()` before
+  downloading Hunyuan3D-2mv weights. VRAM budgeting: a 16 GB card running a ~16 GB LLM leaves
+  little headroom — use llama.cpp `--sleep-idle-seconds`, lower `-ngl`, or burst juggling.
+
+## Non-goals / untouched Windows assumptions
+
+- `os.name == "nt"` guards elsewhere (CREATE_NO_WINDOW, `os.startfile`, registry) already
+  degrade gracefully on POSIX — no changes needed.
+- `llama_cpp_bin/` Model Manager runtime install remains Windows-centric; on POSIX the
+  backend finds `llama-server` via `PATH` or an explicit `llama_server_path`.

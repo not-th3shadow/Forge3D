@@ -198,20 +198,23 @@ def test_region_stall_excludes_rotating_finding_ids(tmp_path, monkeypatch) -> No
     project = ProjectManager.create(tmp_path / "SculptRegionStall", "SculptRegionStallTest")
     bridge = FakeBridge()
 
-    def rotating_report(n: int) -> InspectionReport:
-        return _report([_finding(fid=f"fnd-rotating-{n}")])
+    class _RotatingAgent(AutonomousSculptAgent):
+        """Observes an inexhaustible stream of fresh-id Global findings (never converges on its own)."""
 
-    # Every observe hands out a fresh Global finding id; every modify reverts. Reports are consumed
-    # twice per iteration (before + after), so six entries cover three iterations plus the final empty observe.
-    script = [rotating_report(n) for n in range(1, 7)]
-    agent = _ScriptedAgent(
-        bridge, project, script=script, config=SculptAgentConfig(max_iterations=6, stall_max_attempts=3)
-    )
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self._n = 0
+
+        def build_geometry_report(self) -> InspectionReport:
+            self._n += 1
+            return _report([_finding(fid=f"fnd-rotating-{self._n}")])
+
+    agent = _RotatingAgent(bridge, project, config=SculptAgentConfig(max_iterations=6, stall_max_attempts=3))
 
     result = agent.run()
 
-    # Iterations 1-3 revert on 'Upper torso'; the region counter trips and excludes its findings,
-    # so iteration 4 observes nothing left instead of grinding to max_iterations.
+    # Iterations 1-3 revert on 'Upper torso'; the region counter trips and the selector skips the
+    # stalled region entirely, so iteration 4 observes nothing left instead of grinding to max_iterations.
     assert result.stopped_reason == "no_actionable_defects"
     assert len(result.iterations) == 3
     assert all(r.decision == "reverted" for r in result.iterations)

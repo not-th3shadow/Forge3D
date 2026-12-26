@@ -117,10 +117,31 @@ class AssignMaterialParams(BaseModel):
     ior: float = Field(default=1.45, ge=1.0, le=3.0)
 
 
-class SculptPlaceholderParams(BaseModel):
+class SculptBrushParams(BaseModel):
     object_name: str = ""
+    center: list[float] | None = Field(default=None, min_length=3, max_length=3)  # object-local; default: bounding-box center
     radius: float = Field(default=0.1, gt=0.0)
     strength: float = Field(default=0.5, ge=0.0, le=1.0)
+    direction: str = Field(default="normal", pattern="^(normal|toward_center|away_from_center)$")
+    vertex_group: str = ""
+
+
+class SculptGrabParams(BaseModel):
+    object_name: str = ""
+    center: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    radius: float = Field(default=0.1, gt=0.0)
+    strength: float = Field(default=0.5, ge=0.0, le=1.0)
+    offset: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    vertex_group: str = ""
+
+
+class SmoothRegionParams(BaseModel):
+    object_name: str = ""
+    center: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    radius: float = Field(default=0.15, gt=0.0)
+    factor: float = Field(default=0.5, ge=0.0, le=1.0)
+    iterations: int = Field(default=4, ge=1, le=32)
+    vertex_group: str = ""
 
 
 class RenderPlaceholderParams(BaseModel):
@@ -324,6 +345,27 @@ def build_default_tool_registry() -> ToolRegistry:
             params_model=AssignMaterialParams,
         ),
         ToolDefinition(
+            name="sculpt_draw",
+            category=ToolCategory.SCULPTING,
+            description="Headless draw brush: falloff-weighted vertex displacement along normals or toward/away from a center point.",
+            phase_target="Phase 4",
+            params_model=SculptBrushParams,
+        ),
+        ToolDefinition(
+            name="sculpt_grab",
+            category=ToolCategory.SCULPTING,
+            description="Headless grab brush: translate a falloff-weighted region by an offset vector.",
+            phase_target="Phase 4",
+            params_model=SculptGrabParams,
+        ),
+        ToolDefinition(
+            name="smooth_region",
+            category=ToolCategory.SCULPTING,
+            description="Falloff-weighted Laplacian smoothing inside a region to flatten bulges and local noise.",
+            phase_target="Phase 4",
+            params_model=SmoothRegionParams,
+        ),
+        ToolDefinition(
             name="shutdown",
             category=ToolCategory.PROJECT,
             description="Gracefully shut down the Forge3D-owned Blender bridge process.",
@@ -335,8 +377,6 @@ def build_default_tool_registry() -> ToolRegistry:
 
     # --- Planned Future Tool Schemas (Phase 3-5) ---
     planned = [
-        ("sculpt_draw", ToolCategory.SCULPTING, "Interactive Draw sculpt brush (GUI context required).", True, "Phase 4", SculptPlaceholderParams),
-        ("sculpt_grab", ToolCategory.SCULPTING, "Localized vertex grab deformation.", False, "Phase 4", SculptPlaceholderParams),
         ("voxel_remesh", ToolCategory.SCULPTING, "Uniform voxel remeshing for organic assets.", False, "Phase 4", EmptyParams),
         ("render_multi_angle", ToolCategory.INSPECTION, "Render standardized multi-angle orthographic/3-quarter views.", False, "Phase 3", RenderPlaceholderParams),
         ("capture_depth_normal", ToolCategory.INSPECTION, "Capture depth and normal maps for reference comparison.", False, "Phase 3", RenderPlaceholderParams),

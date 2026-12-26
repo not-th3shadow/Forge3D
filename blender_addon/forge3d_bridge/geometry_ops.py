@@ -472,6 +472,196 @@ def recalculate_normals(object_name: str = "") -> dict[str, Any]:
     return {"object_name": obj.name, "stats": inspect_scene_mesh_stats()}
 
 
+# ---------------------------------------------------------------------------
+# Headless sculpt brushes (Phase 4) — pure bmesh, no GUI brush context needed.
+# Center/offset arguments are interpreted in object-local coordinates; when the
+# object has a non-identity transform, world-space points are converted on entry.
+# ---------------------------------------------------------------------------
+
+
+def _sculpt_center_local(obj: bpy.types.Object, center: list[float] | None) -> Vector:
+    """Resolve a brush center in object-local space (explicit point or bounding-box center)."""
+    if center is not None and len(center) == 3:
+        return obj.matrix_world.inverted() @ Vector((float(center[0]), float(center[1]), float(center[2])))
+    corner_sum = Vector((0.0, 0.0, 0.0))
+    for corner in obj.bound_box:
+        corner_sum += Vector(corner)
+    return corner_sum / 8.0
+
+
+def _sculpt_weights(
+    bm: bmesh.types.BMesh,
+    obj: bpy.types.Object,
+    center: Vector,
+    radius: float,
+    vertex_group: str = "",
+) -> dict[int, float]:
+    """Compact smooth falloff weight per affected vertex index (0 outside radius).
+
+    When ``vertex_group`` is given, deformation is locked to vertices carrying a
+    positive weight in that group (region-specific geometry locking).
+    """
+    weights: dict[int, float] = {}
+    deform_index = -1
+    group_index = -1
+    if vertex_group:
+        vg = obj.vertex_groups.get(vertex_group)
+        if vg is None:
+            raise ValueError(f"Vertex group '{vertex_group}' not found on object '{obj.name}'.")
+        deform_index = bm.verts.layers.deform.verify()
+        group_index = vg.index
+
+    for v in bm.verts:
+        d = (v.co - center).length
+        if d >= radius:
+            continue
+        t = d / radius
+        w = (1.0 - t * t) ** 2
+        if deform_index >= 0:
+            vg_w = float(bm.verts[v.index][deform_index].get(group_index, 0.0))
+            if vg_w <= 0.0:
+                continue
+            w *= min(1.0, vg_w)
+        weights[v.index] = w
+    return weights
+
+
+def sculpt_draw(
+    object_name: str = "",
+    center: list[float] | None = None,
+    radius: float = 0.1,
+    strength: float = 0.5,
+    direction: str = "normal",
+    vertex_group: str = "",
+) -> dict[str, Any]:
+    """Draw-style brush: displace vertices within the falloff radius along normals or toward/away from the center."""
+    obj = resolve_target_object(object_name)
+    if direction not in ("normal", "toward_center", "away_from_center"):
+        raise ValueError(f"Unsupported sculpt direction: {direction}")
+    local_center = _sculpt_center_local(obj, center)
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(obj.data)
+        weights = _sculpt_weights(bm, obj, local_center, radius, vertex_group)
+        max_disp = 0.0
+        for v in bm.verts:
+            if v.index not in weights:
+                continue
+            w = weights[v.index]
+            amount = radius * strength * w
+            if direction == "normal":
+                delta = Vector(v.normal) * amount
+            else:
+                toward = local_center - v.co
+                if toward.length > 1e-9:
+                    unit = toward.normalized()
+                    sign = 1.0 if direction == "toward_center" else -1.0
+                    delta = unit * (sign * amount)
+                else:
+                    delta = Vector((0.0, 0.0, 0.0))
+            v.co += delta
+            max_disp = max(max_disp, delta.length)
+        bm.to_mesh(obj.data)
+        obj.data.update()
+    finally:
+        bm.free()
+    return {
+        "object_name": obj.name,
+        "affected_vertices": len(weights),
+        "max_displacement": round(max_disp, 6),
+        "stats": inspect_scene_mesh_stats(),
+    }
+
+
+def sculpt_grab(
+    object_name: str = "",
+    center: list[float] | None = None,
+    radius: float = 0.1,
+    strength: float = 0.5,
+    offset: list[float] | None = None,
+    vertex_group: str = "",
+) -> dict[str, Any]:
+    """Grab-style brush: translate the weighted region by a smooth-falloff-weighted offset vector."""
+    obj = resolve_target_object(object_name)
+    raw = offset or [0.0, 0.0, 0.0]
+    off_world = Vector((float(raw[0]), float(raw[1]), float(raw[2])))
+    local_center = _sculpt_center_local(obj, center)
+    # Convert the world-space offset into object-local direction (rotation/scale aware).
+    mw3 = obj.matrix_world.to_3x3()
+    local_offset = mw3.inverted() @ off_world
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(obj.data)
+        weights = _sculpt_weights(bm, obj, local_center, radius, vertex_group)
+        max_disp = 0.0
+        for v in bm.verts:
+            if v.index not in weights:
+                continue
+            delta = local_offset * (weights[v.index] * strength)
+            v.co += delta
+            max_disp = max(max_disp, delta.length)
+        bm.to_mesh(obj.data)
+        obj.data.update()
+    finally:
+        bm.free()
+    return {
+        "object_name": obj.name,
+        "affected_vertices": len(weights),
+        "max_displacement": round(max_disp, 6),
+        "stats": inspect_scene_mesh_stats(),
+    }
+
+
+def smooth_region(
+    object_name: str = "",
+    center: list[float] | None = None,
+    radius: float = 0.15,
+    factor: float = 0.5,
+    iterations: int = 4,
+    vertex_group: str = "",
+) -> dict[str, Any]:
+    """Falloff-weighted Laplacian smoothing inside a region — flattens bulges and local noise without touching the rest."""
+    obj = resolve_target_object(object_name)
+    local_center = _sculpt_center_local(obj, center)
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(obj.data)
+        weights = _sculpt_weights(bm, obj, local_center, radius, vertex_group)
+        if not weights:
+            return {
+                "object_name": obj.name,
+                "affected_vertices": 0,
+                "iterations": iterations,
+                "stats": inspect_scene_mesh_stats(),
+            }
+        neighbor_map = {v.index: [e.other_vert(v).index for e in v.link_edges] for v in bm.verts if v.index in weights}
+        for _ in range(max(1, iterations)):
+            targets: dict[int, Vector] = {}
+            for idx, neighbors in neighbor_map.items():
+                if not neighbors:
+                    continue
+                avg = Vector((0.0, 0.0, 0.0))
+                for nidx in neighbors:
+                    avg += bm.verts[nidx].co
+                avg /= float(len(neighbors))
+                targets[idx] = avg
+            max_disp = 0.0
+            for idx, avg in targets.items():
+                delta = (avg - bm.verts[idx].co) * (factor * weights[idx])
+                bm.verts[idx].co += delta
+                max_disp = max(max_disp, delta.length)
+        bm.to_mesh(obj.data)
+        obj.data.update()
+    finally:
+        bm.free()
+    return {
+        "object_name": obj.name,
+        "affected_vertices": len(weights),
+        "iterations": iterations,
+        "stats": inspect_scene_mesh_stats(),
+    }
+
+
 def assign_pbr_material(
     object_name: str = "",
     material_name: str = "ForgeMaterial",

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -70,7 +72,16 @@ class SettingsPage(QWidget):
             self.vision_backend.setCurrentIndex(vidx)
 
         self.llama_server_path = self._path_picker(settings.llama_server_path, is_file=True)
-        self.llama_server_path[1].setPlaceholderText("Auto-detect H:\\Forge3D\\Models\\runtime\\llama_cpp_bin\\llama-server.exe")
+        if os.name == "nt":
+            self.llama_server_path[1].setPlaceholderText(
+                "Auto-detect H:\\Forge3D\\Models\\runtime\\llama_cpp_bin\\llama-server.exe"
+            )
+            server_label = "llama-server.exe:"
+        else:
+            self.llama_server_path[1].setPlaceholderText(
+                "Auto-detect llama-server or unified 'llama' CLI on PATH (e.g. ~/.local/bin/llama)"
+            )
+            server_label = "llama-server / llama:"
 
         self.llama_server_url = QLineEdit(settings.llama_server_url)
         self.llama_server_url.setPlaceholderText("Attach mode: e.g. http://127.0.0.1:8081 (external llama-server)")
@@ -101,7 +112,7 @@ class SettingsPage(QWidget):
         form.addRow("GPU VRAM Budget:", self.vram_budget)
         form.addRow("GPU VRAM Reserve:", self.vram_reserve)
         form.addRow("Vision Backend:", self.vision_backend)
-        form.addRow("llama-server.exe:", self.llama_server_path[0])
+        form.addRow(server_label, self.llama_server_path[0])
         form.addRow("llama-server URL (attach):", self.llama_server_url)
         form.addRow("llama-server API key (attach):", self.llama_server_api_key)
         form.addRow("Preferred Blender Mode:", self.pref_mode)

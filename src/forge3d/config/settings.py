@@ -46,12 +46,41 @@ def atomic_write_text(target: Path, content: str, keep_backup: bool = True) -> N
     os.replace(tmp_path, target)
 
 
+def _default_projects_dir() -> str:
+    """Platform-aware default projects directory."""
+    if os.name == "nt":
+        return r"H:\Forge3D\Projects"
+    return str(Path.home() / "Forge3D" / "Projects")
+
+
+def _default_export_dir() -> str:
+    """Platform-aware default export directory."""
+    if os.name == "nt":
+        return r"H:\Blender Assets"
+    return str(Path.home() / "Blender Assets")
+
+
+def _default_models_dir() -> str:
+    """Platform-aware default model catalog directory."""
+    if os.name == "nt":
+        return r"H:\Forge3D\Models"
+    return str(Path.home() / "Forge3D" / "Models")
+
+
+def _worker_python(venv_name: str) -> Path:
+    """Resolve the python executable inside an isolated venv for the current OS."""
+    repo_root = Path(__file__).resolve().parents[3]
+    if os.name == "nt":
+        return repo_root / venv_name / "Scripts" / "python.exe"
+    return repo_root / venv_name / "bin" / "python3"
+
+
 class AppSettings(BaseModel):
     """User-configurable desktop application settings."""
 
-    default_projects_dir: str = Field(default=r"H:\Forge3D\Projects")
-    default_export_dir: str = Field(default=r"H:\Blender Assets")
-    models_dir: str = Field(default=r"H:\Forge3D\Models")
+    default_projects_dir: str = Field(default_factory=_default_projects_dir)
+    default_export_dir: str = Field(default_factory=_default_export_dir)
+    models_dir: str = Field(default_factory=_default_models_dir)
     blender_executable: str = Field(default="")
     ai_worker_python: str = Field(default="")
     default_generation_backend: str = Field(default="hy3dgen_local")
@@ -73,18 +102,16 @@ class AppSettings(BaseModel):
     recent_projects: list[str] = Field(default_factory=list)
 
     def resolve_ai_worker_python(self) -> Path:
-        """Return configured AI worker python executable or default <repo>/.venv-ai/Scripts/python.exe."""
+        """Return configured AI worker python executable or default <repo>/.venv-ai interpreter."""
         if self.ai_worker_python.strip():
             return Path(self.ai_worker_python.strip())
-        repo_root = Path(__file__).resolve().parents[3]
-        return repo_root / ".venv-ai" / "Scripts" / "python.exe"
+        return _worker_python(".venv-ai")
 
     def resolve_vision_worker_python(self) -> Path:
-        """Return configured vision worker python executable or default <repo>/.venv-vision/Scripts/python.exe."""
+        """Return configured vision worker python executable or default <repo>/.venv-vision interpreter."""
         if self.vision_worker_python.strip():
             return Path(self.vision_worker_python.strip())
-        repo_root = Path(__file__).resolve().parents[3]
-        return repo_root / ".venv-vision" / "Scripts" / "python.exe"
+        return _worker_python(".venv-vision")
 
     def add_recent_project(self, project_dir: str, limit: int = 12) -> None:
         norm = str(Path(project_dir).resolve())

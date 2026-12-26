@@ -11,12 +11,13 @@ Verified on: CachyOS (kernel 6.x, Wayland), Blender 5.3.1, CPython 3.13.18 via u
 
 | # | Area | Change |
 | - | ---- | ------ |
-| 1 | `config/settings.py` | Default projects/export/models dirs resolve via `os.name` instead of hardcoded `H:\` paths; `resolve_ai_worker_python()` / `resolve_vision_worker_python()` pick `Scripts/python.exe` (Windows) or `bin/python3` (POSIX). New optional `llama_server_url` setting. |
+| 1 | `config/settings.py` | Default projects/export/models dirs resolve via `os.name` instead of hardcoded `H:\` paths; `resolve_ai_worker_python()` / `resolve_vision_worker_python()` pick `Scripts/python.exe` (Windows) or `bin/python3` (POSIX). New optional `llama_server_url` setting. **Path normalization**: `_normalize_path()` expands `~` and resolves relative paths against CWD; `resolve_projects_dir()`, `resolve_export_dir()`, `resolve_models_dir()`, `resolve_llama_server_path()` return absolute `Path`/`str`. |
 | 2 | `blender/detector.py` | `_search_posix_blender()` detects Blender from snap (`/snap/blender`), system + per-user flatpak deployments, `/opt/blender*/`, and `~/blender*/`. Windows registry/Steam paths untouched. |
 | 3 | `hardware/detector.py` | `query_amd_gpu()` reads amdgpu sysfs VRAM counters (`/sys/class/drm/card*/device/mem_info_vram_total|used`) with rocm-smi product-name lookup and PCI-id fallback; `detect_environment()` falls back to it when `nvidia-smi` is absent; CPU name read from `/proc/cpuinfo` on Linux. |
 | 4 | `vision/backends/llamacpp_backend.py` | **Attach mode**: `LlamaCppVisionBackend(endpoint_url=...)` talks to an already-running OpenAI-compatible llama-server instead of spawning its own process (`/health` probe cached 2 s; `load_model()` only verifies reachability). `_resolve_server_exe()` looks for `llama-server` (not `.exe`) on POSIX and falls back to `PATH`. |
 | 5 | `scripts/setup_venv.sh`, `launch_forge3d.sh` | POSIX counterparts of `setup_venv.ps1` / `launch_forge3d.ps1`. Prefers uv-managed CPython 3.13 (distros like Arch have no `python3.13` package), falls back to system 3.12/3.11. |
-| 6 | `LINUX_PORT.md` | This document. |
+| 6 | `scripts/setup_ai_venv.sh` | ROCm AI worker venv setup: torch/torchvision from ROCm wheel index (`FORGE3D_TORCH_INDEX` override), hy3dgen `--no-deps`, offline guards, verified Phase 2 generation on gfx1201. |
+| 7 | `LINUX_PORT.md` | This document. |
 
 ## Setup (Linux)
 

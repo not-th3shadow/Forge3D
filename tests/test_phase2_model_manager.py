@@ -159,10 +159,11 @@ def test_installed_hunyuan3d_2mv_and_strict_offline() -> None:
     from forge3d.config.settings import AppSettings
     from forge3d.generation.backends.hy3dgen_backend import Hunyuan3DLocalBackend
 
-    models_dir = Path(r"H:\Forge3D\Models")
+    settings = AppSettings.load()  # Load from ~/.forge3d/settings.json or FORGE3D_CONFIG_DIR
+    models_dir = settings.resolve_models_dir()
     model_dir = models_dir / "tencent" / "Hunyuan3D-2mv"
     if not (model_dir / "install_manifest.json").exists():
-        pytest.skip("Hunyuan3D-2mv weights not installed at H:\\Forge3D\\Models on this machine.")
+        pytest.skip(f"Hunyuan3D-2mv weights not installed at {models_dir} on this machine.")
 
     entry = ModelManagerService(models_dir).get_model("hunyuan3d-2mv")
     assert entry is not None

@@ -89,6 +89,20 @@ class GeometryInspectionResult(BaseModel):
     high_aspect_triangle_count: int = 0
     mean_polygon_density: float = 0.0
     max_local_density_ratio: float = 0.0
+    # Separate rendering-vertex vs geometric-topology metrics (Milestone 4A.1)
+    render_vertex_count: int = 0
+    render_seam_split_vertex_count: int = 0
+    geometric_vertex_count: int = 0
+    geometric_non_manifold_edge_count: int = 0
+    geometric_boundary_edge_count: int = 0
+    geometric_boundary_loop_count: int = 0
+    geometric_disconnected_components: int = 0
+    geometric_small_floater_count: int = 0
+    geometric_inconsistent_normal_edge_count: int = 0
+    geometric_watertight: bool | None = None
+    has_vertex_normals_attr: bool = False
+    has_uv_attr: bool = False
+    file_size_bytes: int = 0
     # Optional checks (None when skipped/disabled)
     self_intersection_pair_count: int | None = None
     thin_region_face_count: int | None = None
@@ -118,10 +132,13 @@ class RegistrationTransform(BaseModel):
 
 
 class DiscrepancyRegion(BaseModel):
-    kind: Literal["missing", "excess"]
+    kind: Literal["missing", "excess", "filled_opening", "extra_opening"]
     bbox_norm: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0])  # x0, y0, x1, y1 in [0,1]
     area_ratio: float = 0.0
     pixel_count: int = 0
+    thickness_norm: float = 0.0
+    anatomical_side: str = ""
+    local_iou: float | None = None
 
 
 class ViewComparisonResult(BaseModel):
@@ -145,6 +162,9 @@ class ViewComparisonResult(BaseModel):
     contour_similarity: float = 0.0
     missing_regions: list[DiscrepancyRegion] = Field(default_factory=list)
     excess_regions: list[DiscrepancyRegion] = Field(default_factory=list)
+    ref_opening_count: int = 0
+    render_opening_count: int = 0
+    opening_regions: list[DiscrepancyRegion] = Field(default_factory=list)
     alignment_confidence: float = 0.0
     low_confidence: bool = False
     confidence_notes: list[str] = Field(default_factory=list)
@@ -156,6 +176,9 @@ class AsymmetryComparisonResult(BaseModel):
     render_lr_asymmetry_score: float | None = None
     ref_front_lr_asymmetry: float | None = None
     render_front_lr_asymmetry: float | None = None
+    ref_back_lr_asymmetry: float | None = None
+    render_back_lr_asymmetry: float | None = None
+    asymmetry_axis: str = ""
     asymmetry_consistency: float | None = None
     potential_mirrored_duplication: bool = False
     potential_missing_asymmetry: bool = False
@@ -226,6 +249,8 @@ class InspectionFinding(BaseModel):
     recommended_correction: str = ""
     suggested_blender_tool: str = ""
     status: FindingStatus = FindingStatus.UNREVIEWED
+    verification_status: Literal["unverified", "confirmed", "probable", "uncertain", "rejected"] = "unverified"
+    evidence_provenance: list[str] = Field(default_factory=list)
     reviewer_notes: str = ""
 
 

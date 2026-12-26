@@ -61,9 +61,24 @@ def _make_clay_material(name: str = "_ForgeInspect_Clay") -> bpy.types.Material:
     nodes.clear()
     out = nodes.new("ShaderNodeOutputMaterial")
     bsdf = nodes.new("ShaderNodeBsdfPrincipled")
-    bsdf.inputs["Base Color"].default_value = (0.64, 0.65, 0.67, 1.0)
+    bsdf.inputs["Roughness"].default_value = 0.48
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = 0.42
     bsdf.inputs["Metallic"].default_value = 0.0
-    bsdf.inputs["Roughness"].default_value = 0.52
+
+    # Sculptural mid-gray clay darkened subtly in crevices via AO so fine relief reads clearly
+    ao = nodes.new("ShaderNodeAmbientOcclusion")
+    ao.samples = 16
+    ao.inputs["Distance"].default_value = 0.06
+    ao.inputs["Color"].default_value = (0.36, 0.37, 0.39, 1.0)
+
+    mix_ao = nodes.new("ShaderNodeMix")
+    mix_ao.data_type = "RGBA"
+    mix_ao.blend_type = "MULTIPLY"
+    mix_ao.inputs["Factor"].default_value = 0.45
+    mix_ao.inputs[6].default_value = (0.36, 0.37, 0.39, 1.0)  # Socket A
+    links.new(ao.outputs["AO"], mix_ao.inputs[7])             # Socket B
+    links.new(mix_ao.outputs[2], bsdf.inputs["Base Color"])   # Result
     links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
     return mat
 
@@ -226,12 +241,13 @@ def _extract_silhouette_from_rgba(rgba_path: Path, out_path: Path) -> None:
 
 def _setup_studio_lighting(scene: bpy.types.Scene, collection: bpy.types.Collection) -> list[bpy.types.Object]:
     created: list[bpy.types.Object] = []
-    # Neutral 3-point + soft overhead fill for clear concave/facial readability
+    # Balanced sculptural 5-light rig with subtle symmetric side-fill so both anatomical sides read clearly
     rig = (
-        (2.8, (50.0, 0.0, 35.0), (1.0, 0.99, 0.97)),     # Key
-        (1.9, (55.0, 0.0, -145.0), (0.94, 0.96, 1.0)),   # Fill
-        (1.5, (72.0, 0.0, 125.0), (0.95, 0.98, 1.0)),    # Rim
-        (0.9, (12.0, 0.0, 0.0), (1.0, 1.0, 1.0)),        # Top bounce
+        (1.35, (48.0, 0.0, 32.0), (1.0, 0.99, 0.97)),     # Key (front-left +X raking 3/4)
+        (0.68, (52.0, 0.0, -42.0), (0.94, 0.96, 1.0)),    # Front-right fill (lifts -X side, ~2:1 key/fill)
+        (0.62, (66.0, 0.0, 150.0), (0.96, 0.98, 1.0)),    # Rear-left rim separation
+        (0.45, (66.0, 0.0, -150.0), (0.95, 0.97, 1.0)),   # Rear-right rim separation
+        (0.20, (140.0, 0.0, 0.0), (0.96, 0.97, 1.0)),     # Subtle underside bounce
     )
     for idx, (energy, rot_deg, color) in enumerate(rig):
         ld = bpy.data.lights.new(f"_ForgeInspectSun_{idx}", type="SUN")
@@ -249,8 +265,8 @@ def _setup_studio_lighting(scene: bpy.types.Scene, collection: bpy.types.Collect
         nt = world.node_tree
     bg = nt.nodes.get("Background")
     if bg:
-        bg.inputs["Color"].default_value = (0.85, 0.87, 0.90, 1.0)
-        bg.inputs["Strength"].default_value = 0.72
+        bg.inputs["Color"].default_value = (0.55, 0.58, 0.62, 1.0)
+        bg.inputs["Strength"].default_value = 0.24
     scene.world = world
     return created
 
@@ -286,9 +302,13 @@ def _render_in_isolated_scene(
     temp_scene.render.image_settings.color_mode = "RGBA"
     temp_scene.render.image_settings.color_depth = "8"
 
-    # Consistent AgX / Standard base settings for clay, Raw for linear data passes
-    clay_view_transform = "Standard"
-    temp_scene.view_settings.view_transform = clay_view_transform
+    # AgX preserves highlight roll-off on sculptural clay; fallback to Standard if unavailable
+    try:
+        temp_scene.view_settings.view_transform = "AgX"
+        clay_view_transform = "AgX"
+    except Exception:
+        temp_scene.view_settings.view_transform = "Standard"
+        clay_view_transform = "Standard"
     temp_scene.view_settings.look = "None"
     temp_scene.view_settings.exposure = 0.0
     temp_scene.view_settings.gamma = 1.0
@@ -429,8 +449,8 @@ def _render_in_isolated_scene(
                     temp_scene.render.image_settings.color_depth = "8"
                     temp_scene.render.film_transparent = bool(transparent_bg)
                     if bg_node:
-                        bg_node.inputs["Color"].default_value = (0.85, 0.87, 0.90, 1.0)
-                        bg_node.inputs["Strength"].default_value = 0.72
+                        bg_node.inputs["Color"].default_value = (0.55, 0.58, 0.62, 1.0)
+                        bg_node.inputs["Strength"].default_value = 0.24
 
                 out_file = out_dir / f"{view_name}_{pass_name}.png"
                 temp_scene.render.filepath = str(out_file)
@@ -445,6 +465,7 @@ def _render_in_isolated_scene(
             rendered_files[view_name] = view_files
 
         payload = {
+            "pipeline_version": 3,
             "output_dir": str(out_dir),
             "resolution": int(resolution),
             "views": views,
@@ -462,6 +483,8 @@ def _render_in_isolated_scene(
                 "target_center": [round(float(x), 8) for x in target_center],
                 "orig_bounds_min": [round(float(x), 8) for x in orig_bounds_min],
                 "orig_bounds_max": [round(float(x), 8) for x in orig_bounds_max],
+                "ortho_scale": round(float(ortho_scale), 8),
+                "dist": round(float(dist), 8),
             },
             "cameras": cameras_meta,
             "files": rendered_files,
@@ -514,8 +537,14 @@ def render_inspection_suite(
     camera_type: str = "ORTHO",
     transparent_bg: bool = True,
     object_names: list[str] | None = None,
+    fixed_normalization: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Render standardized nondestructive inspection suite for the current Blender scene."""
+    """Render standardized nondestructive inspection suite for the current Blender scene.
+
+    When ``fixed_normalization`` is provided (from a prior render's ``cameras.json``),
+    camera transforms, scale, offset, target center, distance, and ``ortho_scale`` are
+    frozen exactly instead of re-framing around the modified mesh bounds.
+    """
     req_views = list(views or STANDARD_VIEWS)
     for v in req_views:
         if v not in STANDARD_VIEWS:
@@ -538,13 +567,24 @@ def render_inspection_suite(
     if not source_meshes:
         raise ValueError("No mesh objects available to render in the current scene.")
 
-    mn, mx = _compute_world_bounds(source_meshes)
-    center = (mn + mx) * 0.5
-    size = mx - mn
-    max_dim = max(size.x, size.y, size.z, 1e-4)
-    norm_scale = 1.0 / max_dim
-    target_center = Vector((0.0, 0.0, 0.5))
-    norm_offset = target_center - (center * norm_scale)
+    if fixed_normalization is not None:
+        norm_scale = float(fixed_normalization["scale"])
+        norm_offset = Vector(tuple(float(x) for x in fixed_normalization["offset"]))
+        target_center = Vector(tuple(float(x) for x in fixed_normalization.get("target_center", (0.0, 0.0, 0.5))))
+        mn = Vector(tuple(float(x) for x in fixed_normalization.get("orig_bounds_min", (0.0, 0.0, 0.0))))
+        mx = Vector(tuple(float(x) for x in fixed_normalization.get("orig_bounds_max", (1.0, 1.0, 1.0))))
+        ortho_scale = float(fixed_normalization.get("ortho_scale", 1.28))
+        dist = float(fixed_normalization.get("dist", 3.0))
+    else:
+        mn, mx = _compute_world_bounds(source_meshes)
+        center = (mn + mx) * 0.5
+        size = mx - mn
+        max_dim = max(size.x, size.y, size.z, 1e-4)
+        norm_scale = 1.0 / max_dim
+        target_center = Vector((0.0, 0.0, 0.5))
+        norm_offset = target_center - (center * norm_scale)
+        ortho_scale = 1.28
+        dist = 3.0
 
     return _render_in_isolated_scene(
         source_meshes=source_meshes,
@@ -557,8 +597,8 @@ def render_inspection_suite(
         norm_offset=norm_offset,
         orig_bounds_min=mn,
         orig_bounds_max=mx,
-        ortho_scale=1.28,
-        dist=3.0,
+        ortho_scale=ortho_scale,
+        dist=dist,
         camera_type=camera_type,
         transparent_bg=transparent_bg,
     )

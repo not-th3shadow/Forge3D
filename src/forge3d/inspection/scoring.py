@@ -130,13 +130,27 @@ def compute_quality_scorecard(
         f for f in findings
         if f.source_type == FindingSourceType.AI_VISUAL_INFERENCE
         and f.status != FindingStatus.DISMISSED
+        and f.verification_status != "rejected"
         and not f.insufficient_evidence
     ]
     if vision_ran:
         # Advisory indicator clearly labeled as AI-inferred, never objective truth
         miss_pen = 0.0
         for f in ai_findings:
-            if f.category in ("missing_feature", "feature_completeness", "facial_features", "hands_fingers", "accessories"):
+            if f.category in (
+                "missing_feature",
+                "missing_component",
+                "feature_completeness",
+                "facial_features",
+                "hands_fingers",
+                "fused_geometry",
+                "extra_or_duplicated_component",
+                "asymmetry_duplication",
+                "unintentional_symmetry",
+                "lost_intentional_asymmetry",
+                "anatomical_deficiency",
+                "accessories",
+            ):
                 w = {"critical": 25.0, "high": 14.0, "medium": 8.0, "low": 4.0}.get(f.severity.value, 2.0)
                 miss_pen += w * max(0.3, f.confidence)
         val = max(0.0, round(100.0 - min(90.0, miss_pen), 1))
@@ -166,7 +180,7 @@ def compute_quality_scorecard(
     if vision_ran:
         surf_pen = 0.0
         for f in ai_findings:
-            if f.category in ("surface_definition", "detail_loss", "sculpt_detail", "smoothing"):
+            if f.category in ("surface_definition", "lost_surface_detail", "detail_loss", "sculpt_detail", "smoothing"):
                 w = {"critical": 22.0, "high": 12.0, "medium": 7.0, "low": 3.0}.get(f.severity.value, 2.0)
                 surf_pen += w * max(0.3, f.confidence)
         val = max(0.0, round(100.0 - min(90.0, surf_pen), 1))

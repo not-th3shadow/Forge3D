@@ -127,10 +127,12 @@ def main() -> int:
     app = QApplication.instance() or QApplication(sys.argv)
     apply_theme(app)
 
+    import tempfile
     SCRATCH.mkdir(parents=True, exist_ok=True)
-    settings = AppSettings.load()
-    settings.auto_unload_ai_model = False
-    settings.low_vram_cpu_offload = False
+    host_settings = AppSettings.load()
+    _cfg_tmp = tempfile.TemporaryDirectory(prefix="forge3d_p21_cfg_")
+    os.environ["FORGE3D_CONFIG_DIR"] = _cfg_tmp.name
+    settings = host_settings.model_copy(update={"auto_unload_ai_model": False, "low_vram_cpu_offload": False})
 
     win = MainWindow(settings=settings, start_monitor=True)
     win.auto_apply_recovery = True

@@ -48,9 +48,25 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="forge3d_p3_desktop_") as td:
         tmp = Path(td)
-        settings = AppSettings.load()
-        settings.default_projects_dir = str(tmp / "Projects")
-        settings.default_export_dir = str(tmp / "Exports")
+        # Capture read-only host tool paths before isolating FORGE3D_CONFIG_DIR
+        host_settings = AppSettings.load()
+        os.environ["FORGE3D_CONFIG_DIR"] = str(tmp / "cfg")
+        settings = AppSettings(
+            default_projects_dir=str(tmp / "Projects"),
+            default_export_dir=str(tmp / "Exports"),
+            models_dir=host_settings.models_dir,
+            blender_executable=host_settings.blender_executable,
+        )
+        # Build read-only temp project copy & import refs BEFORE win.show() starts the watchdog
+        # so startup timing measures MainWindow itself honestly rather than synchronous fixture I/O.
+        proj = ProjectManager.create(tmp / "Projects", "Phase3_Desktop_Chest", asset_category=AssetCategory.PROP)
+        proj.import_mesh_copy(src_glb)
+        for ref in meta.get("references", []):
+            slot = ReferenceSlotType(ref["slot"])
+            rp = src_chest / ref["original_rel_path"]
+            if rp.exists():
+                import_reference_file(proj, slot, rp)
+
         win = MainWindow(settings=settings, start_monitor=False)
         win.resize(1520, 920)
         win.show()
@@ -81,13 +97,6 @@ def main() -> int:
             print(f"Saved screenshot: {out}", flush=True)
 
         try:
-            proj = ProjectManager.create(tmp / "Projects", "Phase3_Desktop_Chest", asset_category=AssetCategory.PROP)
-            local_glb = proj.import_mesh_copy(src_glb)
-            for ref in meta.get("references", []):
-                slot = ReferenceSlotType(ref["slot"])
-                rp = src_chest / ref["original_rel_path"]
-                if rp.exists():
-                    import_reference_file(proj, slot, rp)
             win._set_active_project(proj)
             _pump(1.2)
             assert win.viewport_panel.viewport.gl_ready
@@ -160,6 +169,19 @@ def main() -> int:
         finally:
             win.close()
             app.processEvents()
+            log_src = tmp / "cfg" / "logs"
+            if log_src.exists():
+                log_dst = ARTIFACT_DIR / "phase3_desktop_logs"
+                log_dst.mkdir(parents=True, exist_ok=True)
+                saved_logs: list[str] = []
+                for lf in log_src.glob("*.log"):
+                    dest = log_dst / lf.name
+                    shutil.copy2(lf, dest)
+                    saved_logs.append(lf.name)
+                if "gui_freeze_dumps.log" in saved_logs:
+                    print(f"WATCHDOG_FREEZE_DUMP_PRESERVED: {log_dst / 'gui_freeze_dumps.log'}", flush=True)
+                elif saved_logs:
+                    print(f"Desktop logs preserved ({', '.join(saved_logs)}): {log_dst}", flush=True)
 
 
 if __name__ == "__main__":

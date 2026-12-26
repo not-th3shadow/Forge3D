@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -120,40 +121,76 @@ def _align_render_to_reference(
     ref_cx, ref_cy = (rx0 + rx1) * 0.5, (ry0 + ry1) * 0.5
     ren_cx, ren_cy = (mx0 + mx1) * 0.5, (my0 + my1) * 0.5
 
-    # Initial uniform scale matching height (primary) and width (secondary)
+    # Multi-start isotropic scale seeds so missing/extra protrusions along ONE axis
+    # never drag the main body into scale drift (strictly uniform scale + translation, zero warping).
+    ref_area = max(1, int(np.sum(ref_mask)))
+    ren_area = max(1, int(np.sum(ren_mask)))
     s_h = ref_h / ren_h
     s_w = ref_w / ren_w
-    s0 = 0.5 * (s_h + s_w)
+    s_area = float(np.sqrt(ref_area / ren_area))
+    s_mid = 0.5 * (s_h + s_w)
 
     # Evaluate on a downsampled canvas using the SAME pixel scale factor for both ref and render
-    work_scale = min(1.0, 192.0 / max(rh, rw))
+    work_scale = min(1.0, 160.0 / max(rh, rw))
     wh, ww = max(32, int(round(rh * work_scale))), max(32, int(round(rw * work_scale)))
     rsh, rsw = max(16, int(round(ren_mask.shape[0] * work_scale))), max(16, int(round(ren_mask.shape[1] * work_scale)))
     ref_sm = cv2.resize(ref_mask.astype(np.uint8) * 255, (ww, wh), interpolation=cv2.INTER_NEAREST) > 127
     ren_sm = cv2.resize(ren_mask.astype(np.uint8) * 255, (rsw, rsh), interpolation=cv2.INTER_NEAREST) > 127
 
-    best_iou = -1.0
-    best_params = (s0, ref_cx - s0 * ren_cx, ref_cy - s0 * ren_cy)
+    seeds = [s_h, s_w, s_area, s_mid]
+    s_lo = max(0.05, min(seeds) * 0.90)
+    s_hi = min(20.0, max(seeds) * 1.08)
+    raw_scales = sorted(set([round(float(x), 4) for x in list(np.linspace(s_lo, s_hi, 6)) + seeds]))
+    # Keep at most 9 well-spaced scales including exact s_h, s_w, s_area
+    if len(raw_scales) > 9:
+        exact = sorted(set(round(float(x), 4) for x in (s_h, s_w, s_area)))
+        extras = [s for s in raw_scales if s not in exact]
+        keep_n = max(0, 9 - len(exact))
+        step = max(1, len(extras) // max(1, keep_n)) if keep_n > 0 else 1
+        raw_scales = sorted(exact + extras[::step][:keep_n])
 
-    # Coarse search over uniform scale around [min(s_h, s_w)*0.9 .. max(s_h, s_w)*1.1]
-    s_lo = max(0.05, min(s_h, s_w) * 0.88)
-    s_hi = min(20.0, max(s_h, s_w) * 1.12)
-    shift_range = max(6.0, max(ref_w, ref_h) * 0.08) * work_scale
-    for sc in np.linspace(s_lo, s_hi, 7):
+    shift_range = max(8.0, max(ref_w, ref_h) * 0.18) * work_scale
+    coarse_hits: list[tuple[float, float, float, float]] = []
+    for sc in raw_scales:
         base_tx = (ref_cx - sc * ren_cx) * work_scale
         base_ty = (ref_cy - sc * ren_cy) * work_scale
-        for dtx in np.linspace(-shift_range, shift_range, 5):
-            for dty in np.linspace(-shift_range, shift_range, 5):
-                # In downsampled space, ren_sm already scaled by work_scale so scale ratio stays `sc`
+        for dtx in np.linspace(-shift_range, shift_range, 9):
+            for dty in np.linspace(-shift_range, shift_range, 9):
                 w_m = _transform_mask_isotropic(ren_sm, float(sc), float(base_tx + dtx), float(base_ty + dty), wh, ww)
                 score = _iou(ref_sm, w_m)
-                if score > best_iou:
-                    best_iou = score
-                    best_params = (
-                        float(sc),
-                        float((base_tx + dtx) / work_scale),
-                        float((base_ty + dty) / work_scale),
-                    )
+                coarse_hits.append((
+                    score,
+                    float(sc),
+                    float((base_tx + dtx) / work_scale),
+                    float((base_ty + dty) / work_scale),
+                ))
+
+    coarse_hits.sort(key=lambda t: t[0], reverse=True)
+    best_iou = coarse_hits[0][0] if coarse_hits else -1.0
+    best_params = (
+        (coarse_hits[0][1], coarse_hits[0][2], coarse_hits[0][3])
+        if coarse_hits
+        else (s_mid, ref_cx - s_mid * ren_cx, ref_cy - s_mid * ren_cy)
+    )
+
+    # Fine local refinement around the top-2 coarse candidates (±3% scale, ±3% shift)
+    fine_shift = max(2.0, max(ref_w, ref_h) * 0.03) * work_scale
+    for _, sc0, tx0, ty0 in coarse_hits[:2]:
+        for sc in np.linspace(max(0.05, sc0 * 0.97), min(20.0, sc0 * 1.03), 5):
+            # Re-anchor translation shift relative to candidate center delta
+            tx_base = tx0 * work_scale - (sc - sc0) * ren_cx * work_scale
+            ty_base = ty0 * work_scale - (sc - sc0) * ren_cy * work_scale
+            for dtx in np.linspace(-fine_shift, fine_shift, 5):
+                for dty in np.linspace(-fine_shift, fine_shift, 5):
+                    w_m = _transform_mask_isotropic(ren_sm, float(sc), float(tx_base + dtx), float(ty_base + dty), wh, ww)
+                    score = _iou(ref_sm, w_m)
+                    if score > best_iou:
+                        best_iou = score
+                        best_params = (
+                            float(sc),
+                            float((tx_base + dtx) / work_scale),
+                            float((ty_base + dty) / work_scale),
+                        )
 
     sc, tx, ty = best_params
     aligned_full = _transform_mask_isotropic(ren_mask, sc, tx, ty, rh, rw)
@@ -171,7 +208,7 @@ def _align_render_to_reference(
         ty=round(ty, 2),
         confidence=round(conf, 3),
         low_confidence=low_conf,
-        method="isotropic_centroid_iou",
+        method="isotropic_multistart_iou",
     )
 
 
@@ -242,11 +279,69 @@ def _contour_similarity(ref_mask: np.ndarray, ren_mask: np.ndarray) -> float:
     return round(float(1.0 / (1.0 + dist * 2.0)), 3)
 
 
-def _extract_discrepancy_regions(diff_mask: np.ndarray, ref_area: int, kind: str, min_ratio: float = 0.008) -> list[DiscrepancyRegion]:
+def _tag_anatomical_side(bbox_norm: list[float], view: str, ref_bbox: tuple[int, int, int, int] | None, img_w: int, img_h: int) -> str:
+    """Tag discrepancy side using Forge3D canonical anatomical axes (+X left, -X right)."""
+    cx = 0.5 * (bbox_norm[0] + bbox_norm[2])
+    cy = 0.5 * (bbox_norm[1] + bbox_norm[3])
+    if ref_bbox is not None and img_w > 0 and img_h > 0:
+        rx0, ry0, rx1, ry1 = ref_bbox
+        obj_cx = 0.5 * (rx0 + rx1) / img_w
+        obj_cy = 0.5 * (ry0 + ry1) / img_h
+        obj_w = max(1e-4, (rx1 - rx0) / img_w)
+        obj_h = max(1e-4, (ry1 - ry0) / img_h)
+    else:
+        obj_cx, obj_cy, obj_w, obj_h = 0.5, 0.5, 1.0, 1.0
+
+    parts: list[str] = []
+    if cy < obj_cy - 0.15 * obj_h:
+        parts.append("upper")
+    elif cy > obj_cy + 0.15 * obj_h:
+        parts.append("lower")
+
+    vl = view.lower()
+    if vl == "front":
+        if cx > obj_cx + 0.08 * obj_w:
+            parts.append("anatomical_left")
+        elif cx < obj_cx - 0.08 * obj_w:
+            parts.append("anatomical_right")
+        else:
+            parts.append("center")
+    elif vl == "back":
+        if cx < obj_cx - 0.08 * obj_w:
+            parts.append("anatomical_left")
+        elif cx > obj_cx + 0.08 * obj_w:
+            parts.append("anatomical_right")
+        else:
+            parts.append("center")
+    elif vl in ("left", "right"):
+        parts.append(f"anatomical_{vl}")
+    return "_".join(parts) if parts else "center"
+
+
+def _extract_discrepancy_regions(
+    diff_mask: np.ndarray,
+    ref_area: int,
+    kind: str,
+    *,
+    view: str = "",
+    ref_bbox: tuple[int, int, int, int] | None = None,
+    min_ratio: float = 0.012,
+    min_thickness_px: float | None = None,
+    ref_mask: np.ndarray | None = None,
+    aligned_ren: np.ndarray | None = None,
+) -> list[DiscrepancyRegion]:
     if ref_area <= 0 or not np.any(diff_mask):
         return []
     h, w = diff_mask.shape
-    num_lbl, _lbls, stats, _ = cv2.connectedComponentsWithStats(diff_mask.astype(np.uint8), connectivity=8)
+    if ref_bbox is not None:
+        obj_diag = float(np.hypot(max(1, ref_bbox[2] - ref_bbox[0]), max(1, ref_bbox[3] - ref_bbox[1])))
+    else:
+        obj_diag = float(np.hypot(w, h))
+    obj_diag = max(1.0, obj_diag)
+    eff_min_radius = max(3.5, 0.011 * obj_diag) if min_thickness_px is None else float(min_thickness_px)
+
+    num_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(diff_mask.astype(np.uint8), connectivity=8)
+    dt_all = cv2.distanceTransform(diff_mask.astype(np.uint8), cv2.DIST_L2, 3)
     regions: list[DiscrepancyRegion] = []
     for i in range(1, num_lbl):
         area = int(stats[i, cv2.CC_STAT_AREA])
@@ -257,16 +352,168 @@ def _extract_discrepancy_regions(diff_mask: np.ndarray, ref_area: int, kind: str
         y = int(stats[i, cv2.CC_STAT_TOP])
         bw = int(stats[i, cv2.CC_STAT_WIDTH])
         bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+        sub_lbl = lbls[y : y + bh, x : x + bw]
+        sub_dt = dt_all[y : y + bh, x : x + bw]
+        peak_radius = float(np.max(sub_dt[sub_lbl == i])) if np.any(sub_lbl == i) else 0.0
+        # Filter thin antialiasing/perspective fringes while preserving genuine thick protrusions/gaps
+        if peak_radius < eff_min_radius:
+            continue
+        bbox_norm = [round(x / w, 4), round(y / h, 4), round((x + bw) / w, 4), round((y + bh) / h, 4)]
+        local_iou: float | None = None
+        if ref_mask is not None and aligned_ren is not None:
+            local_iou = round(_iou(ref_mask[y : y + bh, x : x + bw], aligned_ren[y : y + bh, x : x + bw]), 3)
         regions.append(
             DiscrepancyRegion(
                 kind=kind,  # type: ignore[arg-type]
-                bbox_norm=[round(x / w, 4), round(y / h, 4), round((x + bw) / w, 4), round((y + bh) / h, 4)],
+                bbox_norm=bbox_norm,
                 area_ratio=round(ratio, 4),
                 pixel_count=area,
+                thickness_norm=round((2.0 * peak_radius) / obj_diag, 4),
+                anatomical_side=_tag_anatomical_side(bbox_norm, view, ref_bbox, w, h),
+                local_iou=local_iou,
             )
         )
     regions.sort(key=lambda r: r.area_ratio, reverse=True)
     return regions[:10]
+
+
+def _extract_interior_holes_mask(mask: np.ndarray, ref_area: int) -> tuple[np.ndarray, int]:
+    """Return binary mask of genuine interior holes (negative-space openings) and their count."""
+    h, w = mask.shape
+    holes = np.zeros((h, w), dtype=bool)
+    u8 = mask.astype(np.uint8) * 255
+    cnts, hier = cv2.findContours(u8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if hier is None or not cnts:
+        return holes, 0
+    min_hole_area = max(64.0, 0.003 * max(1, ref_area))
+    count = 0
+    for idx, cnt in enumerate(cnts):
+        parent = int(hier[0][idx][3])
+        if parent == -1:
+            continue
+        area = float(cv2.contourArea(cnt))
+        if area < min_hole_area:
+            continue
+        tmp = np.zeros((h, w), dtype=np.uint8)
+        cv2.drawContours(tmp, [cnt], -1, 255, thickness=-1)
+        holes |= tmp > 127
+        count += 1
+    return holes, count
+
+
+def _extract_opening_discrepancies(
+    ref_mask: np.ndarray,
+    aligned_ren: np.ndarray,
+    ref_area: int,
+    *,
+    view: str = "",
+    ref_bbox: tuple[int, int, int, int] | None = None,
+) -> tuple[int, int, list[DiscrepancyRegion]]:
+    """Detect through-openings present in reference that were filled solid in clay (or vice versa)."""
+    ref_holes, ref_cnt = _extract_interior_holes_mask(ref_mask, ref_area)
+    ren_holes, ren_cnt = _extract_interior_holes_mask(aligned_ren, ref_area)
+    filled_mask = ref_holes & (~ren_holes) & aligned_ren
+    extra_mask = ren_holes & (~ref_holes) & ref_mask
+    out: list[DiscrepancyRegion] = []
+    if np.any(filled_mask):
+        out.extend(
+            _extract_discrepancy_regions(
+                filled_mask,
+                ref_area,
+                "filled_opening",
+                view=view,
+                ref_bbox=ref_bbox,
+                min_ratio=0.004,
+                min_thickness_px=2.5,
+            )
+        )
+    if np.any(extra_mask):
+        out.extend(
+            _extract_discrepancy_regions(
+                extra_mask,
+                ref_area,
+                "extra_opening",
+                view=view,
+                ref_bbox=ref_bbox,
+                min_ratio=0.004,
+                min_thickness_px=2.5,
+            )
+        )
+    return ref_cnt, ren_cnt, out
+
+
+def analyze_clay_surface_relief(
+    depth_png_path: str | Path | None,
+    normal_png_path: str | Path | None,
+    bbox_norm: list[float] | None,
+    silhouette_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Measure geometric relief strictly from rendered 3D clay depth/normal passes.
+
+    NEVER assumes RGB reference images contain ground-truth depth or normals.
+    """
+    if bbox_norm is None or len(bbox_norm) != 4:
+        return {"available": False, "normal_edge_density": 0.0, "depth_step_density": 0.0, "is_geometrically_smooth": False}
+    n_path = Path(normal_png_path) if normal_png_path else None
+    d_path = Path(depth_png_path) if depth_png_path else None
+    if (n_path is None or not n_path.exists()) and (d_path is None or not d_path.exists()):
+        return {"available": False, "normal_edge_density": 0.0, "depth_step_density": 0.0, "is_geometrically_smooth": False}
+
+    normal_edge_density = 0.0
+    depth_step_density = 0.0
+    h = w = 0
+    fg_roi: np.ndarray | None = None
+
+    if n_path is not None and n_path.exists():
+        nrm = cv2.imread(str(n_path), cv2.IMREAD_COLOR)
+        if nrm is not None:
+            h, w = nrm.shape[:2]
+            x0, y0 = max(0, int(bbox_norm[0] * w)), max(0, int(bbox_norm[1] * h))
+            x1, y1 = min(w, int(bbox_norm[2] * w)), min(h, int(bbox_norm[3] * h))
+            if x1 - x0 >= 6 and y1 - y0 >= 6:
+                if silhouette_path and Path(silhouette_path).exists():
+                    sm = extract_foreground_mask(silhouette_path)
+                    if sm.shape[:2] == (h, w):
+                        sub_s = sm[y0:y1, x0:x1].astype(np.uint8) * 255
+                        fg_roi = cv2.erode(sub_s, np.ones((3, 3), dtype=np.uint8)) > 127
+                roi_n = nrm[y0:y1, x0:x1].astype(np.float32)
+                gx = cv2.Sobel(roi_n, cv2.CV_32F, 1, 0, ksize=3)
+                gy = cv2.Sobel(roi_n, cv2.CV_32F, 0, 1, ksize=3)
+                mag = np.linalg.norm(gx, axis=2) + np.linalg.norm(gy, axis=2)
+                vals = mag[fg_roi] if (fg_roi is not None and np.any(fg_roi)) else mag.reshape(-1)
+                if len(vals) > 0:
+                    normal_edge_density = float(np.mean(vals > 35.0))
+
+    if d_path is not None and d_path.exists():
+        dep = cv2.imread(str(d_path), cv2.IMREAD_UNCHANGED)
+        if dep is not None:
+            if dep.ndim == 3:
+                dep = dep[:, :, 0]
+            dh, dw = dep.shape[:2]
+            x0, y0 = max(0, int(bbox_norm[0] * dw)), max(0, int(bbox_norm[1] * dh))
+            x1, y1 = min(dw, int(bbox_norm[2] * dw)), min(dh, int(bbox_norm[3] * dh))
+            if x1 - x0 >= 6 and y1 - y0 >= 6:
+                roi_d = dep[y0:y1, x0:x1].astype(np.float32)
+                dmax = float(np.max(roi_d))
+                if dmax > 0:
+                    roi_d = roi_d / dmax
+                    gx = cv2.Sobel(roi_d, cv2.CV_32F, 1, 0, ksize=3)
+                    gy = cv2.Sobel(roi_d, cv2.CV_32F, 0, 1, ksize=3)
+                    dmag = np.hypot(gx, gy)
+                    valid = (roi_d > 0.01) & (roi_d < 0.995)
+                    if fg_roi is not None and fg_roi.shape == roi_d.shape:
+                        valid = valid & fg_roi
+                    vals = dmag[valid] if np.any(valid) else dmag.reshape(-1)
+                    if len(vals) > 0:
+                        depth_step_density = float(np.mean(vals > 0.03))
+
+    is_smooth = (normal_edge_density < 0.08) and (depth_step_density < 0.05)
+    return {
+        "available": True,
+        "normal_edge_density": round(normal_edge_density, 4),
+        "depth_step_density": round(depth_step_density, 4),
+        "is_geometrically_smooth": bool(is_smooth),
+    }
 
 
 def _render_overlay_png(ref_mask: np.ndarray, aligned_ren_mask: np.ndarray, out_path: Path) -> None:
@@ -322,8 +569,31 @@ def compare_view_silhouette(
     ren_ar = ((mb[2] - mb[0]) / max(1.0, mb[3] - mb[1])) if mb else 1.0
     ar_diff = abs(ref_ar - ren_ar)
 
-    missing_regs = _extract_discrepancy_regions(ref_mask & (~aligned_ren), ref_area, "missing")
-    excess_regs = _extract_discrepancy_regions(aligned_ren & (~ref_mask), ref_area, "excess")
+    missing_regs = _extract_discrepancy_regions(
+        ref_mask & (~aligned_ren),
+        ref_area,
+        "missing",
+        view=view,
+        ref_bbox=rb,
+        ref_mask=ref_mask,
+        aligned_ren=aligned_ren,
+    )
+    excess_regs = _extract_discrepancy_regions(
+        aligned_ren & (~ref_mask),
+        ref_area,
+        "excess",
+        view=view,
+        ref_bbox=rb,
+        ref_mask=ref_mask,
+        aligned_ren=aligned_ren,
+    )
+    ref_op_cnt, ren_op_cnt, opening_regs = _extract_opening_discrepancies(
+        ref_mask,
+        aligned_ren,
+        ref_area,
+        view=view,
+        ref_bbox=rb,
+    )
 
     notes: list[str] = []
     if reg.low_confidence:
@@ -358,6 +628,9 @@ def compare_view_silhouette(
         contour_similarity=contour_sim,
         missing_regions=missing_regs,
         excess_regions=excess_regs,
+        ref_opening_count=ref_op_cnt,
+        render_opening_count=ren_op_cnt,
+        opening_regions=opening_regs,
         alignment_confidence=reg.confidence,
         low_confidence=reg.low_confidence,
         confidence_notes=notes,
@@ -410,6 +683,8 @@ def analyze_asymmetry_consistency(
     ren_lr: float | None = None
     ref_front_lr: float | None = None
     ren_front_lr: float | None = None
+    ref_back_lr: float | None = None
+    ren_back_lr: float | None = None
 
     if "left" in reference_paths and "right" in reference_paths:
         ref_lr = _pair_lr_asymmetry(
@@ -425,30 +700,80 @@ def analyze_asymmetry_consistency(
         ref_front_lr = _self_lr_asymmetry(extract_foreground_mask(reference_paths["front"]))
     if "front" in render_silhouette_paths:
         ren_front_lr = _self_lr_asymmetry(extract_foreground_mask(render_silhouette_paths["front"]))
+    if "back" in reference_paths:
+        ref_back_lr = _self_lr_asymmetry(extract_foreground_mask(reference_paths["back"]))
+    if "back" in render_silhouette_paths:
+        ren_back_lr = _self_lr_asymmetry(extract_foreground_mask(render_silhouette_paths["back"]))
 
-    if ref_lr is None and ref_front_lr is None:
+    if ref_lr is None and ref_front_lr is None and ref_back_lr is None:
         return AsymmetryComparisonResult(available=False, summary="Insufficient side/front views for asymmetry analysis.")
 
-    # Use side-pair asymmetry primarily, falling back to front self-asymmetry
-    ref_asym = ref_lr if ref_lr is not None else (ref_front_lr or 0.0)
-    ren_asym = ren_lr if ren_lr is not None else (ren_front_lr or 0.0)
+    # Evaluate BOTH axes independently — never let a symmetric side pair (~0.003)
+    # mask a large front/back reflection asymmetry drop (e.g., 0.184 -> 0.011)!
+    side_drop = (
+        ref_lr is not None
+        and ren_lr is not None
+        and (ref_lr >= 0.08)
+        and (ren_lr < ref_lr * 0.45)
+        and ((ref_lr - ren_lr) >= 0.05)
+    )
+    front_drop = (
+        ref_front_lr is not None
+        and ren_front_lr is not None
+        and (ref_front_lr >= 0.08)
+        and (ren_front_lr < ref_front_lr * 0.45)
+        and ((ref_front_lr - ren_front_lr) >= 0.05)
+    )
+    back_drop = (
+        ref_back_lr is not None
+        and ren_back_lr is not None
+        and (ref_back_lr >= 0.08)
+        and (ren_back_lr < ref_back_lr * 0.45)
+        and ((ref_back_lr - ren_back_lr) >= 0.05)
+    )
+    fb_drop = front_drop or back_drop
+    if side_drop and fb_drop:
+        asym_axis = "both"
+    elif fb_drop:
+        asym_axis = "front_back"
+    elif side_drop:
+        asym_axis = "left_right"
+    else:
+        asym_axis = ""
+
+    # Pick dominant measurable axis for headline consistency summary
+    candidates: list[tuple[float, float]] = []
+    if ref_lr is not None and ren_lr is not None:
+        candidates.append((ref_lr, ren_lr))
+    if ref_front_lr is not None and ren_front_lr is not None:
+        candidates.append((ref_front_lr, ren_front_lr))
+    if ref_back_lr is not None and ren_back_lr is not None:
+        candidates.append((ref_back_lr, ren_back_lr))
+    if candidates:
+        ref_asym, ren_asym = max(candidates, key=lambda pair: abs(pair[0] - pair[1]))
+    else:
+        ref_asym = ref_lr or ref_front_lr or ref_back_lr or 0.0
+        ren_asym = ren_lr or ren_front_lr or ren_back_lr or 0.0
+
     diff = abs(ref_asym - ren_asym)
     consistency = round(float(np.clip(1.0 - diff * 2.0, 0.0, 1.0)), 3)
 
-    # Flag only when references CLEARLY have asymmetry and the render lost it (possible mirroring/duplication)
-    # Intentional asymmetric armor matched by the render is NOT flagged!
-    pot_dup = (ref_asym >= 0.08) and (ren_asym < ref_asym * 0.45) and (diff >= 0.05)
-    pot_missing = (ref_asym >= 0.12) and (ren_asym < 0.05)
+    # Flag ONLY when references clearly have asymmetry and the render lost it (never flag matched asymmetry)
+    pot_dup = side_drop or fb_drop
+    pot_missing = any(
+        (ra >= 0.12 and rb < 0.05)
+        for ra, rb in candidates
+    )
 
     if pot_dup:
         summary = (
-            f"Reference views exhibit asymmetry ({ref_asym:.2f}) whereas the rendered model appears "
-            f"more symmetric ({ren_asym:.2f}) — possible mirrored duplication or missing one-sided feature."
+            f"Reference exhibits asymmetry on '{asym_axis}' axis ({ref_asym:.2f}) whereas the rendered model "
+            f"appears more symmetric ({ren_asym:.2f}) — possible mirrored duplication or lost one-sided feature."
         )
-    elif ref_asym >= 0.08:
+    elif max((p[0] for p in candidates), default=0.0) >= 0.08:
         summary = (
-            f"Intentional reference asymmetry detected ({ref_asym:.2f}); rendered model asymmetry is {ren_asym:.2f} "
-            f"(consistency {consistency:.2f})."
+            f"Intentional reference asymmetry preserved ({ref_asym:.2f} ref vs {ren_asym:.2f} render, "
+            f"consistency {consistency:.2f})."
         )
     else:
         summary = f"References are largely symmetric ({ref_asym:.2f}); rendered model asymmetry is {ren_asym:.2f}."
@@ -459,6 +784,9 @@ def analyze_asymmetry_consistency(
         render_lr_asymmetry_score=ren_lr,
         ref_front_lr_asymmetry=ref_front_lr,
         render_front_lr_asymmetry=ren_front_lr,
+        ref_back_lr_asymmetry=ref_back_lr,
+        render_back_lr_asymmetry=ren_back_lr,
+        asymmetry_axis=asym_axis,
         asymmetry_consistency=consistency,
         potential_mirrored_duplication=pot_dup,
         potential_missing_asymmetry=pot_missing,
@@ -590,70 +918,124 @@ def comparison_to_findings(summary: ReferenceComparisonSummary) -> list[Inspecti
             )
 
         for mr in vr.missing_regions[:3]:
-            if mr.area_ratio >= 0.03:
+            if mr.area_ratio >= 0.022 and (mr.thickness_norm == 0.0 or mr.thickness_norm >= 0.022):
+                side_lbl = f" ({mr.anatomical_side.replace('_', ' ')})" if mr.anatomical_side else ""
                 findings.append(
                     InspectionFinding(
                         category="missing_silhouette",
-                        region_label=f"{vr.view.title()} View",
+                        region_label=f"{vr.view.title()} View{side_lbl}",
                         description=(
-                            f"Potentially missing silhouette region in '{vr.view}' view "
-                            f"(red overlay, {mr.area_ratio * 100:.1f}% of reference area)."
+                            f"Potentially missing silhouette region in '{vr.view}' view{side_lbl} "
+                            f"(red overlay, {mr.area_ratio * 100:.1f}% of reference area, thickness={mr.thickness_norm:.3f})."
                         ),
                         severity=FindingSeverity.MEDIUM if mr.area_ratio < 0.08 else FindingSeverity.HIGH,
                         confidence=round(min(0.95, vr.alignment_confidence * 0.9), 3),
                         source_type=FindingSourceType.QUANTITATIVE_REFERENCE,
                         detection_method="silhouette_diff_missing",
-                        supporting_evidence=[f"area_ratio={mr.area_ratio:.4f}", f"bbox_norm={mr.bbox_norm}"],
+                        supporting_evidence=[
+                            f"area_ratio={mr.area_ratio:.4f}",
+                            f"thickness_norm={mr.thickness_norm:.4f}",
+                            f"side={mr.anatomical_side}",
+                            f"bbox_norm={mr.bbox_norm}",
+                        ],
                         relevant_reference_image=vr.reference_path,
                         relevant_rendered_view=vr.render_path,
                         overlay_image=vr.overlay_path,
                         view_name=vr.view,
                         bbox_2d_norm=mr.bbox_norm,
+                        evidence_provenance=["channel:deterministic_visual_cv", "silhouette_diff_missing"],
                         recommended_correction="Compare red region against reference to verify if geometry is missing or occluded.",
                         suggested_blender_tool="sculpt_draw",
                     )
                 )
 
         for er in vr.excess_regions[:3]:
-            if er.area_ratio >= 0.035:
+            if er.area_ratio >= 0.025 and (er.thickness_norm == 0.0 or er.thickness_norm >= 0.022):
+                side_lbl = f" ({er.anatomical_side.replace('_', ' ')})" if er.anatomical_side else ""
                 findings.append(
                     InspectionFinding(
                         category="excess_silhouette",
-                        region_label=f"{vr.view.title()} View",
+                        region_label=f"{vr.view.title()} View{side_lbl}",
                         description=(
-                            f"Potentially excessive silhouette region in '{vr.view}' view "
-                            f"(blue overlay, {er.area_ratio * 100:.1f}% of reference area)."
+                            f"Potentially excessive silhouette region in '{vr.view}' view{side_lbl} "
+                            f"(blue overlay, {er.area_ratio * 100:.1f}% of reference area, thickness={er.thickness_norm:.3f})."
                         ),
                         severity=FindingSeverity.LOW if er.area_ratio < 0.08 else FindingSeverity.MEDIUM,
                         confidence=round(min(0.95, vr.alignment_confidence * 0.85), 3),
                         source_type=FindingSourceType.QUANTITATIVE_REFERENCE,
                         detection_method="silhouette_diff_excess",
-                        supporting_evidence=[f"area_ratio={er.area_ratio:.4f}", f"bbox_norm={er.bbox_norm}"],
+                        supporting_evidence=[
+                            f"area_ratio={er.area_ratio:.4f}",
+                            f"thickness_norm={er.thickness_norm:.4f}",
+                            f"side={er.anatomical_side}",
+                            f"bbox_norm={er.bbox_norm}",
+                        ],
                         relevant_reference_image=vr.reference_path,
                         relevant_rendered_view=vr.render_path,
                         overlay_image=vr.overlay_path,
                         view_name=vr.view,
                         bbox_2d_norm=er.bbox_norm,
+                        evidence_provenance=["channel:deterministic_visual_cv", "silhouette_diff_excess"],
                         recommended_correction="Compare blue region against reference to verify unintended protrusion or extra volume.",
                         suggested_blender_tool="sculpt_grab",
                     )
                 )
 
+        for op in vr.opening_regions[:3]:
+            side_lbl = f" ({op.anatomical_side.replace('_', ' ')})" if op.anatomical_side else ""
+            is_filled = op.kind == "filled_opening"
+            findings.append(
+                InspectionFinding(
+                    category=op.kind,
+                    region_label=f"{vr.view.title()} Opening{side_lbl}",
+                    description=(
+                        f"{'Through-opening visible in reference appears filled solid' if is_filled else 'Extra interior opening not present in reference'} "
+                        f"in '{vr.view}' view ({op.area_ratio * 100:.1f}% of reference area)."
+                    ),
+                    severity=FindingSeverity.HIGH if is_filled else FindingSeverity.MEDIUM,
+                    confidence=round(min(0.95, vr.alignment_confidence * 0.9), 3),
+                    source_type=FindingSourceType.QUANTITATIVE_REFERENCE,
+                    detection_method=f"negative_space_{op.kind}",
+                    supporting_evidence=[
+                        f"area_ratio={op.area_ratio:.4f}",
+                        f"ref_openings={vr.ref_opening_count}",
+                        f"render_openings={vr.render_opening_count}",
+                        f"bbox_norm={op.bbox_norm}",
+                    ],
+                    relevant_reference_image=vr.reference_path,
+                    relevant_rendered_view=vr.render_path,
+                    overlay_image=vr.overlay_path,
+                    view_name=vr.view,
+                    bbox_2d_norm=op.bbox_norm,
+                    evidence_provenance=["channel:deterministic_visual_cv", f"negative_space_{op.kind}"],
+                    recommended_correction="Compare opening silhouette against reference; carve/boolean opening if geometry was filled." if is_filled else "Verify whether interior hole is unintended.",
+                    suggested_blender_tool="boolean_diff" if is_filled else "",
+                )
+            )
+
     if summary.asymmetry.available and summary.asymmetry.potential_mirrored_duplication:
+        ev = [
+            f"axis={summary.asymmetry.asymmetry_axis or 'left_right'}",
+            f"ref_lr_asymmetry={summary.asymmetry.ref_lr_asymmetry_score}",
+            f"render_lr_asymmetry={summary.asymmetry.render_lr_asymmetry_score}",
+            f"ref_front_lr_asymmetry={summary.asymmetry.ref_front_lr_asymmetry}",
+            f"render_front_lr_asymmetry={summary.asymmetry.render_front_lr_asymmetry}",
+        ]
+        if summary.asymmetry.ref_back_lr_asymmetry is not None:
+            ev.append(f"ref_back_lr_asymmetry={summary.asymmetry.ref_back_lr_asymmetry}")
+            ev.append(f"render_back_lr_asymmetry={summary.asymmetry.render_back_lr_asymmetry}")
         findings.append(
             InspectionFinding(
                 category="asymmetry_consistency",
-                region_label="Left / Right Symmetry",
+                region_label=f"Asymmetry ({summary.asymmetry.asymmetry_axis or 'left_right'})",
                 description=summary.asymmetry.summary,
                 severity=FindingSeverity.HIGH,
-                confidence=0.72,
+                confidence=0.78,
                 source_type=FindingSourceType.QUANTITATIVE_REFERENCE,
-                detection_method="left_right_silhouette_asymmetry",
-                supporting_evidence=[
-                    f"ref_lr_asymmetry={summary.asymmetry.ref_lr_asymmetry_score}",
-                    f"render_lr_asymmetry={summary.asymmetry.render_lr_asymmetry_score}",
-                ],
-                recommended_correction="Verify whether a one-sided feature was duplicated symmetrically during generation.",
+                detection_method="silhouette_asymmetry_axis",
+                supporting_evidence=ev,
+                evidence_provenance=["channel:deterministic_visual_cv", "silhouette_asymmetry_axis"],
+                recommended_correction="Verify whether a one-sided feature was duplicated symmetrically or lost during generation.",
                 suggested_blender_tool="separate_components",
             )
         )

@@ -4,7 +4,7 @@
 
 It is designed for artist-directed and future autonomous 3D asset creation with **no mandatory cloud services, paid APIs, external accounts, or asset uploads**.
 
-> **Status**: Phase 1 / 1.1, Phase 2 / 2.1, and Phase 3A–3D are complete and verified. **Milestone 3E** (real local VLM benchmarks with `Qwen/Qwen3-VL-8B-Instruct-GGUF`) is awaiting explicit approval to download VLM weights and the `llama.cpp` runtime.
+> **Status**: Phases 1/1.1, 2/2.1, 3A–3E, and **Phase 4 Milestones 4A, 4A.1, 4B & 4C** (transactional deterministic-first refinement engine, GLB export fidelity hardening, geodesic deformation masks, multi-view silhouette correction, strict 8-gate completion criteria, iterative multi-step refinement, tube-slice & Taubin relaxation ops, supervised `suggest_only` real-world proposal cards, guarded Blender 5.2 repair/deformation ops, and frozen-camera standalone HTML proofs) are implemented and verified. Default mode remains `suggest_only`; Milestone 4D is pending explicit approval. See [PHASE4_ARCHITECTURE.md](PHASE4_ARCHITECTURE.md) and [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 ---
 
@@ -24,12 +24,12 @@ It is designed for artist-directed and future autonomous 3D asset creation with 
 - **Non-destructive mesh handling**: raw AI meshes preserved untouched; optional cleaned working copy; non-destructive Blender import into `Forge3D_Generated`.
 - **Responsive async pipeline**: `O(F)` NumPy mesh loader/validator (no SciPy fallback freeze), async viewport loading, `BackgroundTaskWorker` for IPC/IO, `GuiResponsivenessWatchdog` with freeze stack dumps, and interrupted job/candidate recovery.
 
-### Phase 3 (3A–3D) — Inspection, Comparison & Local VLM Architecture
-- **Standardized Blender 5.2 Rendering**: 10-angle nondestructive inspection suite (`clay`, `silhouette`, 16-bit linear `depth`, `normal`, `ao`, `wireframe`, `original_material`) with content-addressed caching and on-demand Blender EEVEE Studio Preview.
+### Phase 3 (3A–3E) — Deterministic-First Hybrid Inspection & Local VLM
+- **Standardized Blender 5.2 Rendering**: 10-angle nondestructive inspection suite (`clay`, `silhouette`, 16-bit linear `depth`, `normal`, `ao`, `wireframe`, `original_material`, `pipeline_version=3`) with content-addressed caching and on-demand Blender EEVEE Studio Preview.
 - **Viewport Lighting Upgrades**: 5 lighting presets (`Neutral Studio`, `Sculpt Inspection`, `Soft Studio`, `High Contrast`, `Original Material`), Clay shader, exposure control, grid-below-asset, and fixed progress/ETA resets.
-- **Deterministic Geometry & Reference Comparison**: Pure `O(F)` / `O(F log F)` topology inspection + isotropic silhouette registration with Red/Blue missing/excess overlays and left/right asymmetry consistency checking.
-- **Depth-Aware Regions, Reporting & Inspect UI**: Visibility-correct 2D→3D surface projection, manual rectangular ROI selector, regional close-ups with provenance tracking, versioned Pydantic reports, JSON/HTML exports, transparent 8-indicator Quality Scorecard (`N/A` when unmeasured), candidate report diffs, and read-only Phase 4 / 4.5 advisory interfaces.
-- **GPU Resource Manager & Local VLM Adapters**: Sequential VRAM coordination (`GpuResourceManager`) and interchangeable `VisionBackendAdapter` (`LlamaCppVisionBackend` + `TransformersVisionBackend`) ready for `Qwen/Qwen3-VL-8B-Instruct-GGUF`. *(No VLM weights or `llama.cpp` binaries are downloaded yet.)*
+- **Deterministic Geometry & Phase 3B+ CV Comparison**: Pure `O(F)` / `O(F log F)` topology inspection + multi-start isotropic silhouette registration, thickness filtering, negative-space opening detection (`filled_opening`/`extra_opening`), Red/Blue overlays, and front/back + L/R asymmetry axes (`100%` precision, `88.9%` recall, `0/4` clean-control FPs on controlled defects).
+- **Depth-Aware Regions, Reporting & Inspect UI**: Visibility-correct 2D→3D surface projection, manual rectangular ROI selector, regional close-ups with provenance tracking, versioned Pydantic reports, JSON/HTML exports, transparent 8-indicator Quality Scorecard (`N/A` when unmeasured), candidate report diffs, read-only Phase 4 / 4.5 advisory interfaces, and full `InspectionPanel` workspace.
+- **Local VLM & Hybrid Evidence Fusion (`hybrid.py`)**: Sequential VRAM coordination (`GpuResourceManager`), interchangeable `VisionBackendAdapter` (`LlamaCppVisionBackend`, `ExternalOpenAIVisionBackend`, `TransformersVisionBackend`), verified local `Qwen3-VL-8B-Instruct Q8_0` (`9.19 GiB`, `--load-mode none`, `74.6%` peak RAM), domain-neutral `obs_v5` Observe-Then-Compare pipeline, and non-erasure hybrid fusion (`100%` recall across controlled defect classes; uncorroborated VLM-only claims strictly advisory).
 
 ---
 
@@ -124,6 +124,7 @@ It is designed for artist-directed and future autonomous 3D asset creation with 
 ## Documentation Index
 
 - [AGENTS.md](AGENTS.md) — AI coding agent & contributor invariants, commands, and pitfalls
+- [PHASE4_ARCHITECTURE.md](PHASE4_ARCHITECTURE.md) — Phase 3 readiness classification, Deterministic-First Authority Model & Phase 4 plan
 - [MODEL_SETUP.md](MODEL_SETUP.md) — Local model installation, offline layout, `transformers 5.x` compatibility, and VLM setup
 - [ARCHITECTURE.md](ARCHITECTURE.md) — System design, 3-environment isolation, IPC security, and extension points
 - [ROADMAP.md](ROADMAP.md) — Phase 1–9 development plan

@@ -1,0 +1,507 @@
+"""Generalizable post-edit residual geometry and multi-view discrepancy analyzer.
+
+Distinguishes legitimate thin reference-supported structures (antennae, hinges, wires,
+accessories) from unintended post-boolean detached fragments and residual slivers.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from forge3d.inspection.comparison import (
+    _transform_mask_isotropic,
+    extract_foreground_mask,
+)
+from forge3d.inspection.geometry import load_per_object_raw_meshes
+from forge3d.inspection.regions import gltf_to_blender
+from forge3d.inspection.renderer import InspectionRenderResult
+from forge3d.inspection.schemas import (
+    GeometryInspectionResult,
+    ReferenceComparisonSummary,
+)
+from forge3d.refinement.schemas import (
+    ProtectedRegionSpec,
+    ResidualAnalysisResult,
+    ResidualFragmentInfo,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _aabb_intersects(
+    a_min: np.ndarray,
+    a_max: np.ndarray,
+    b_min: np.ndarray,
+    b_max: np.ndarray,
+    eps: float = 1e-4,
+) -> bool:
+    return bool(np.all(a_max >= b_min - eps) and np.all(b_max >= a_min - eps))
+
+
+def _project_points_ref_support(
+    pts_bl: np.ndarray,
+    renders: InspectionRenderResult | None,
+    comparison: ReferenceComparisonSummary | None,
+    reference_paths: dict[str, Path] | None,
+) -> float:
+    """Return mean fraction of projected 3D points falling inside reference silhouettes across views."""
+    if len(pts_bl) == 0 or renders is None or comparison is None or not reference_paths:
+        return 1.0  # Conservative: assume supported if we cannot check!
+    if not renders.cameras_json_path.exists():
+        return 1.0
+
+    try:
+        cam_data = json.loads(renders.cameras_json_path.read_text(encoding="utf-8"))
+        norm = cam_data.get("normalization", {})
+        ns = float(norm.get("scale", 1.0))
+        no = np.asarray(norm.get("offset", [0.0, 0.0, 0.0]), dtype=np.float64)
+    except Exception:
+        return 1.0
+
+    if len(pts_bl) > 400:
+        idx = np.linspace(0, len(pts_bl) - 1, 400, dtype=int)
+        pts_bl = pts_bl[idx]
+    hom = np.hstack((pts_bl * ns + no, np.ones((len(pts_bl), 1), dtype=np.float64)))
+
+    ratios: list[float] = []
+    for vr in comparison.views:
+        ref_p = reference_paths.get(vr.view)
+        cam = (cam_data.get("cameras") or {}).get(vr.view)
+        if ref_p is None or not ref_p.exists() or cam is None:
+            continue
+        ref_mask = extract_foreground_mask(ref_p)
+        rh, rw = ref_mask.shape
+        vm = np.asarray(cam["view_matrix"], dtype=np.float64)
+        pm = np.asarray(cam["projection_matrix"], dtype=np.float64)
+        clip = (pm @ (vm @ hom.T)).T
+        w = np.where(np.abs(clip[:, 3]) > 1e-8, clip[:, 3], 1.0)
+        u_ren = (clip[:, 0] / w + 1.0) * 0.5
+        v_ren = (1.0 - clip[:, 1] / w) * 0.5
+        ren_res = float(cam.get("resolution", renders.resolution))
+        # Map rendered coords -> reference canvas via isotropic registration
+        rx = np.clip((u_ren * ren_res * vr.registration.scale + vr.registration.tx).astype(np.int64), 0, rw - 1)
+        ry = np.clip((v_ren * ren_res * vr.registration.scale + vr.registration.ty).astype(np.int64), 0, rh - 1)
+        hits = ref_mask[ry, rx]
+        ratios.append(float(np.mean(hits)))
+    return float(np.min(ratios)) if ratios else 1.0
+
+
+def _compute_target_diff_pixels(
+    comparison: ReferenceComparisonSummary | None,
+    target_bboxes_by_view: dict[str, list[float]] | None,
+) -> int:
+    if comparison is None:
+        return 0
+    total = 0
+    for vr in comparison.views:
+        ref_p = Path(vr.reference_path)
+        sil_p = Path(vr.silhouette_path or vr.render_path)
+        if not ref_p.exists() or not sil_p.exists():
+            continue
+        ref_m = extract_foreground_mask(ref_p)
+        ren_m = extract_foreground_mask(sil_p)
+        rh, rw = ref_m.shape
+        aligned = _transform_mask_isotropic(ren_m, vr.registration.scale, vr.registration.tx, vr.registration.ty, rh, rw)
+        diff = ref_m ^ aligned
+        tbox = (target_bboxes_by_view or {}).get(vr.view)
+        if tbox is not None and len(tbox) == 4:
+            x0 = max(0, int((tbox[0] - 0.03) * rw))
+            y0 = max(0, int((tbox[1] - 0.03) * rh))
+            x1 = min(rw, int((tbox[2] + 0.03) * rw) + 1)
+            y1 = min(rh, int((tbox[3] + 0.03) * rh) + 1)
+            roi = np.zeros_like(diff)
+            roi[y0:y1, x0:x1] = True
+            total += int(np.sum(diff & roi))
+        else:
+            total += int(np.sum(diff))
+    return total
+
+
+def _count_sliver_triangles_in_box(
+    mesh_path: Path,
+    target_bounds_blender: list[list[float]] | None,
+    ar_thresh: float = 35.0,
+    altitude_diag_ratio: float = 0.002,
+) -> int:
+    """Count razor-thin needle slivers (extreme aspect ratio AND near-zero altitude).
+
+    Distinguishes real crushed boolean sliver chips from normal closed-wall triangulation fans
+    generated by Blender's EXACT boolean solver on clean arch openings.
+    """
+    per_obj = load_per_object_raw_meshes(mesh_path)
+    if not per_obj:
+        return 0
+    g_min = np.array([np.inf, np.inf, np.inf], dtype=np.float64)
+    g_max = np.array([-np.inf, -np.inf, -np.inf], dtype=np.float64)
+    for _nm, v_g, _f in per_obj:
+        if len(v_g) == 0:
+            continue
+        vb = gltf_to_blender(v_g)
+        g_min = np.minimum(g_min, vb.min(axis=0))
+        g_max = np.maximum(g_max, vb.max(axis=0))
+    diag = float(np.linalg.norm(g_max - g_min)) if np.all(np.isfinite(g_min)) else 1.0
+    alt_thresh = altitude_diag_ratio * max(diag, 1e-4)
+
+    t_min = t_max = None
+    if target_bounds_blender and len(target_bounds_blender) == 2:
+        p0 = np.asarray(target_bounds_blender[0], dtype=np.float64)
+        p1 = np.asarray(target_bounds_blender[1], dtype=np.float64)
+        pad = 0.04
+        t_min, t_max = np.minimum(p0, p1) - pad, np.maximum(p0, p1) + pad
+
+    slivers = 0
+    for _nm, v_g, f in per_obj:
+        if len(f) == 0:
+            continue
+        v = gltf_to_blender(v_g)
+        v0, v1, v2 = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+        if t_min is not None and t_max is not None:
+            ctrs = (v0 + v1 + v2) / 3.0
+            in_box = (
+                (ctrs[:, 0] >= t_min[0]) & (ctrs[:, 0] <= t_max[0])
+                & (ctrs[:, 1] >= t_min[1]) & (ctrs[:, 1] <= t_max[1])
+                & (ctrs[:, 2] >= t_min[2]) & (ctrs[:, 2] <= t_max[2])
+            )
+            if not np.any(in_box):
+                continue
+            v0, v1, v2 = v0[in_box], v1[in_box], v2[in_box]
+        e0, e1, e2 = v1 - v0, v2 - v1, v0 - v2
+        area = 0.5 * np.linalg.norm(np.cross(e0, v2 - v0), axis=1)
+        l0 = np.linalg.norm(e0, axis=1)
+        l1 = np.linalg.norm(e1, axis=1)
+        l2 = np.linalg.norm(e2, axis=1)
+        longest = np.maximum(np.maximum(l0, l1), l2)
+        semi = 0.5 * (l0 + l1 + l2)
+        valid = area > 1e-10
+        if np.any(valid):
+            ar = (longest[valid] * semi[valid]) / (2.0 * area[valid])
+            alt = (2.0 * area[valid]) / np.maximum(longest[valid], 1e-9)
+            slivers += int(np.sum((ar > ar_thresh) & (alt < alt_thresh)))
+    return slivers
+
+
+def _extract_per_object_geometric_components(
+    mesh_path: Path,
+    eps: float = 1e-6,
+) -> list[dict]:
+    """Extract connected geometric components per object with world Blender AABBs & vertices."""
+    per_obj = load_per_object_raw_meshes(mesh_path)
+    comps: list[dict] = []
+    for obj_name, v_g, f in per_obj:
+        if len(v_g) == 0 or len(f) == 0:
+            continue
+        v = gltf_to_blender(v_g)
+        q = np.floor(v / eps + 0.5).astype(np.int64)
+        order = np.lexsort((q[:, 2], q[:, 1], q[:, 0]))
+        qs = q[order]
+        is_new = np.empty(len(qs), dtype=bool)
+        is_new[0] = True
+        is_new[1:] = np.any(qs[1:] != qs[:-1], axis=1)
+        gids = np.cumsum(is_new) - 1
+        inv = np.empty(len(v), dtype=np.int64)
+        inv[order] = gids
+        nv = int(gids[-1]) + 1
+        uniq = np.empty((nv, 3), dtype=np.float64)
+        uniq[gids[is_new]] = v[order[is_new]]
+
+        parent = list(range(nv))
+        f_r = inv[f]
+        for a, b, c in f_r.tolist():
+            ra = a
+            while parent[ra] != ra:
+                parent[ra] = parent[parent[ra]]
+                ra = parent[ra]
+            rb = b
+            while parent[rb] != rb:
+                parent[rb] = parent[parent[rb]]
+                rb = parent[rb]
+            if ra != rb:
+                parent[rb] = ra
+            rc = c
+            while parent[rc] != rc:
+                parent[rc] = parent[parent[rc]]
+                rc = parent[rc]
+            if ra != rc:
+                parent[rc] = ra
+
+        roots = np.empty(len(f_r), dtype=np.int64)
+        for fi, v0 in enumerate(f_r[:, 0].tolist()):
+            r = v0
+            while parent[r] != r:
+                parent[r] = parent[parent[r]]
+                r = parent[r]
+            roots[fi] = r
+
+        u_roots, inv_c, f_cnts = np.unique(roots, return_inverse=True, return_counts=True)
+        for ci in range(len(u_roots)):
+            fm = inv_c == ci
+            cf = f_r[fm]
+            vi = np.unique(cf)
+            pts = uniq[vi]
+            bmin = pts.min(axis=0)
+            bmax = pts.max(axis=0)
+            e0 = uniq[cf[:, 1]] - uniq[cf[:, 0]]
+            e1 = uniq[cf[:, 2]] - uniq[cf[:, 0]]
+            face_areas = 0.5 * np.linalg.norm(np.cross(e0, e1), axis=1)
+            face_ctrs = (uniq[cf[:, 0]] + uniq[cf[:, 1]] + uniq[cf[:, 2]]) / 3.0
+            area = float(np.sum(face_areas))
+            comps.append(
+                {
+                    "obj_name": obj_name,
+                    "pts_bl": pts,
+                    "face_centroids_bl": face_ctrs,
+                    "face_areas": face_areas,
+                    "face_count": int(f_cnts[ci]),
+                    "area": area,
+                    "bmin": bmin,
+                    "bmax": bmax,
+                }
+            )
+    comps.sort(key=lambda c: c["area"], reverse=True)
+    return comps
+
+
+def detect_embedded_carved_stubs(
+    *,
+    after_mesh_path: str | Path,
+    after_renders: InspectionRenderResult | None = None,
+    after_comp: ReferenceComparisonSummary | None = None,
+    reference_paths: dict[str, Path] | None = None,
+    target_bounds_blender: list[list[float]] | None = None,
+    protected_regions: list[ProtectedRegionSpec] | None = None,
+    max_stub_area_ratio: float = 0.12,
+    ref_support_threshold: float = 0.35,
+) -> list[ResidualFragmentInfo]:
+    """Identify flush embedded carved boolean stubs that are NOT reference-supported.
+
+    Safety invariants:
+      - Only inspects vertices strictly OUTSIDE all protected_regions when checking ref support.
+      - Never flags any component that is the sole occupant (or >=75% majority) of a protected AABB.
+    """
+    if target_bounds_blender is None or len(target_bounds_blender) != 2:
+        return []
+    comps = _extract_per_object_geometric_components(Path(after_mesh_path))
+    if len(comps) <= 1:
+        return []
+
+    total_area = max(1e-8, sum(c["area"] for c in comps))
+    g_min = np.min([c["bmin"] for c in comps], axis=0)
+    g_max = np.max([c["bmax"] for c in comps], axis=0)
+    diag = max(1e-6, float(np.linalg.norm(g_max - g_min)))
+
+    p0 = np.asarray(target_bounds_blender[0], dtype=np.float64)
+    p1 = np.asarray(target_bounds_blender[1], dtype=np.float64)
+    t_min = np.minimum(p0, p1) - 0.03 * diag
+    t_max = np.maximum(p0, p1) + 0.03 * diag
+
+    prot_aabbs: list[tuple[np.ndarray, np.ndarray]] = []
+    for pr in protected_regions or []:
+        if len(pr.bounds_3d_blender) == 2:
+            pb0 = np.asarray(pr.bounds_3d_blender[0], dtype=np.float64)
+            pb1 = np.asarray(pr.bounds_3d_blender[1], dtype=np.float64)
+            prot_aabbs.append((np.minimum(pb0, pb1), np.maximum(pb0, pb1)))
+
+    stubs: list[ResidualFragmentInfo] = []
+    for idx, comp in enumerate(comps[1:], start=1):
+        a_ratio = comp["area"] / total_area
+        if a_ratio > max_stub_area_ratio:
+            continue
+        if not _aabb_intersects(comp["bmin"], comp["bmax"], t_min, t_max):
+            continue
+
+        # Check protected-box sole/majority-occupant guard using face-centroid surface area
+        # (prevents subdivided stubs poking into low-poly boxes from tripping raw vertex counts)
+        sole_or_majority = False
+        intersects_prot = False
+        for pb0, pb1 in prot_aabbs:
+            if not _aabb_intersects(comp["bmin"], comp["bmax"], pb0, pb1):
+                continue
+            intersects_prot = True
+            t_in = np.all((comp["face_centroids_bl"] >= pb0 - 1e-3) & (comp["face_centroids_bl"] <= pb1 + 1e-3), axis=1)
+            this_area_in = float(np.sum(comp["face_areas"][t_in])) if np.any(t_in) else 0.0
+            other_area_in = 0.0
+            for j, ocomp in enumerate(comps):
+                if j == idx:
+                    continue
+                o_in = np.all((ocomp["face_centroids_bl"] >= pb0 - 1e-3) & (ocomp["face_centroids_bl"] <= pb1 + 1e-3), axis=1)
+                if np.any(o_in):
+                    other_area_in += float(np.sum(ocomp["face_areas"][o_in]))
+            if other_area_in <= 1e-8 or (
+                this_area_in > 0.0 and (other_area_in / (other_area_in + this_area_in)) < 0.50
+            ):
+                sole_or_majority = True
+                break
+        if sole_or_majority:
+            continue
+
+        # Filter to exterior vertices strictly outside protected regions for honest ref-support test
+        ext_mask = np.ones(len(comp["pts_bl"]), dtype=bool)
+        for pb0, pb1 in prot_aabbs:
+            in_pb = np.all((comp["pts_bl"] >= pb0 - 1e-3) & (comp["pts_bl"] <= pb1 + 1e-3), axis=1)
+            ext_mask &= ~in_pb
+        ext_pts = comp["pts_bl"][ext_mask]
+        if len(ext_pts) < 3:
+            continue
+        ref_ov = _project_points_ref_support(ext_pts, after_renders, after_comp, reference_paths)
+        if ref_ov >= ref_support_threshold:
+            continue
+
+        dims = comp["bmax"] - comp["bmin"]
+        stubs.append(
+            ResidualFragmentInfo(
+                fragment_id=f"stub_{idx:03d}",
+                object_name=comp["obj_name"],
+                bounds_3d_blender=[
+                    [round(float(x), 5) for x in comp["bmin"]],
+                    [round(float(x), 5) for x in comp["bmax"]],
+                ],
+                face_count=comp["face_count"],
+                area_ratio=round(a_ratio, 5),
+                thickness_norm=round(float(np.min(dims)) / diag, 5),
+                reference_supported=False,
+                reference_overlap_ratio=round(ref_ov, 4),
+                intersects_protected=intersects_prot,
+                eligible_for_cleanup=True,
+                classification="embedded_carved_stub",
+            )
+        )
+    return stubs
+
+
+def analyze_post_edit_residuals(
+    *,
+    before_mesh_path: str | Path,
+    after_mesh_path: str | Path,
+    before_geo: GeometryInspectionResult,
+    after_geo: GeometryInspectionResult,
+    before_comp: ReferenceComparisonSummary | None = None,
+    after_comp: ReferenceComparisonSummary | None = None,
+    after_renders: InspectionRenderResult | None = None,
+    reference_paths: dict[str, Path] | None = None,
+    target_bounds_blender: list[list[float]] | None = None,
+    target_bboxes_by_view: dict[str, list[float]] | None = None,
+    protected_regions: list[ProtectedRegionSpec] | None = None,
+    max_fragment_area_ratio: float = 0.08,
+    ref_support_protect_threshold: float = 0.40,
+) -> ResidualAnalysisResult:
+    """Inspect post-edit geometry for detached remnants, residual slivers, and remaining discrepancies."""
+    bef_comps = before_geo.geometric_disconnected_components or before_geo.disconnected_components
+    aft_comps = after_geo.geometric_disconnected_components or after_geo.disconnected_components
+    new_comp_cnt = max(0, aft_comps - bef_comps)
+
+    bef_slivers = _count_sliver_triangles_in_box(Path(before_mesh_path), target_bounds_blender)
+    aft_slivers = _count_sliver_triangles_in_box(Path(after_mesh_path), target_bounds_blender)
+    new_slivers = max(0, aft_slivers - bef_slivers)
+
+    bef_diff_px = _compute_target_diff_pixels(before_comp, target_bboxes_by_view)
+    aft_diff_px = _compute_target_diff_pixels(after_comp, target_bboxes_by_view)
+    rem_ratio = (float(aft_diff_px) / float(bef_diff_px)) if bef_diff_px > 0 else 0.0
+    rem_openings = sum(len(v.opening_regions) for v in after_comp.views) if after_comp else 0
+
+    detached_unref: list[ResidualFragmentInfo] = []
+    protected_thin: list[ResidualFragmentInfo] = []
+    notes: list[str] = []
+
+    comps_after = _extract_per_object_geometric_components(Path(after_mesh_path))
+    if len(comps_after) > 1:
+        total_area = max(1e-8, sum(c["area"] for c in comps_after))
+        g_min = np.min([c["bmin"] for c in comps_after], axis=0)
+        g_max = np.max([c["bmax"] for c in comps_after], axis=0)
+        diag = max(1e-6, float(np.linalg.norm(g_max - g_min)))
+
+        t_min = t_max = None
+        if target_bounds_blender and len(target_bounds_blender) == 2:
+            p0 = np.asarray(target_bounds_blender[0], dtype=np.float64)
+            p1 = np.asarray(target_bounds_blender[1], dtype=np.float64)
+            t_min = np.minimum(p0, p1) - 0.05 * diag
+            t_max = np.maximum(p0, p1) + 0.05 * diag
+
+        for idx, comp in enumerate(comps_after[1:], start=1):
+            a_ratio = comp["area"] / total_area
+            dims = comp["bmax"] - comp["bmin"]
+            thick_norm = float(np.min(dims)) / diag
+            if a_ratio > max_fragment_area_ratio:
+                continue
+            intersects_prot = False
+            for preg in protected_regions or []:
+                if len(preg.bounds_3d_blender) != 2:
+                    continue
+                pb0 = np.asarray(preg.bounds_3d_blender[0], dtype=np.float64)
+                pb1 = np.asarray(preg.bounds_3d_blender[1], dtype=np.float64)
+                if _aabb_intersects(comp["bmin"], comp["bmax"], np.minimum(pb0, pb1), np.maximum(pb0, pb1)):
+                    intersects_prot = True
+                    break
+
+            near_target = (t_min is not None and t_max is not None and _aabb_intersects(comp["bmin"], comp["bmax"], t_min, t_max))
+            ref_ov = _project_points_ref_support(comp["pts_bl"], after_renders, after_comp, reference_paths)
+            ref_sup = ref_ov >= ref_support_protect_threshold
+
+            info = ResidualFragmentInfo(
+                fragment_id=f"frag_{idx:03d}",
+                object_name=comp["obj_name"],
+                bounds_3d_blender=[
+                    [round(float(x), 5) for x in comp["bmin"]],
+                    [round(float(x), 5) for x in comp["bmax"]],
+                ],
+                face_count=comp["face_count"],
+                area_ratio=round(a_ratio, 5),
+                thickness_norm=round(thick_norm, 5),
+                reference_supported=ref_sup,
+                reference_overlap_ratio=round(ref_ov, 4),
+                intersects_protected=intersects_prot,
+                eligible_for_cleanup=(near_target and not intersects_prot and not ref_sup),
+                classification=(
+                    "thin_protected_structure"
+                    if (ref_sup or intersects_prot)
+                    else ("detached_fragment" if near_target else "residual_sliver")
+                ),
+            )
+            if info.eligible_for_cleanup:
+                detached_unref.append(info)
+            elif thick_norm < 0.06 and ref_sup:
+                protected_thin.append(info)
+
+    embedded_stubs = detect_embedded_carved_stubs(
+        after_mesh_path=after_mesh_path,
+        after_renders=after_renders,
+        after_comp=after_comp,
+        reference_paths=reference_paths,
+        target_bounds_blender=target_bounds_blender,
+        protected_regions=protected_regions,
+    )
+    if embedded_stubs:
+        notes.append(f"embedded_carved_stubs={len(embedded_stubs)}")
+
+    has_remnant = (
+        rem_ratio > 0.12
+        or rem_openings > 0
+        or len(detached_unref) > 0
+        or len(embedded_stubs) > 0
+    )
+    if new_slivers > 0:
+        notes.append(f"new_sliver_triangles_in_target={new_slivers}")
+    if detached_unref:
+        notes.append(f"detached_unreferenced_fragments={len(detached_unref)}")
+    if protected_thin:
+        notes.append(f"protected_thin_structures_preserved={len(protected_thin)}")
+    if bef_diff_px > 0:
+        notes.append(f"remaining_target_discrepancy={rem_ratio * 100:.1f}% ({aft_diff_px}/{bef_diff_px} px)")
+
+    return ResidualAnalysisResult(
+        new_disconnected_components=new_comp_cnt,
+        detached_unreferenced_fragments=detached_unref,
+        embedded_carved_stubs=embedded_stubs,
+        protected_thin_components=protected_thin,
+        residual_sliver_count=new_slivers,
+        before_target_diff_px=bef_diff_px,
+        after_target_diff_px=aft_diff_px,
+        remaining_target_discrepancy_ratio=round(rem_ratio, 4),
+        remaining_openings_count=rem_openings,
+        has_visible_residual_remnant=has_remnant,
+        notes=notes,
+    )

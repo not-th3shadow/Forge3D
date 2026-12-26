@@ -169,3 +169,18 @@ def detect_blender_installations(custom_path: str = "") -> list[BlenderInstallat
             )
         )
     return installs
+
+
+_WINDOWS_BLENDER_EXE = r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe"
+
+
+def resolve_blender_executable() -> str:
+    """Platform-aware Blender executable for standalone scripts/tests.
+
+    Prefers `blender` on PATH (pacman/AUR installs on Linux), falls back to the classic
+    Windows install path so upstream scripts keep working unchanged on Windows.
+    """
+    on_path = shutil.which("blender")
+    if on_path:
+        return on_path
+    return _WINDOWS_BLENDER_EXE

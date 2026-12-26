@@ -42,6 +42,7 @@ def project_bbox_to_3d_surface(
     depth_png_path: str | Path | None = None,
     depth_tolerance: float = 0.045,
     max_indices: int = 4000,
+    preloaded_mesh: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[list[int], list[int], list[list[float]] | None, list[list[float]] | None, float]:
     """Project a normalized 2D bbox [x0,y0,x1,y1] onto VISIBLE front-facing 3D surface faces only.
 
@@ -65,7 +66,10 @@ def project_bbox_to_3d_surface(
     depth_near = float(cam["depth_near"])
     depth_far = float(cam["depth_far"])
 
-    verts_gltf, faces, _oc, _mats = load_combined_raw_mesh(Path(mesh_path))
+    if preloaded_mesh is not None:
+        verts_gltf, faces = preloaded_mesh
+    else:
+        verts_gltf, faces, _oc, _mats = load_combined_raw_mesh(Path(mesh_path))
     if len(verts_gltf) == 0 or len(faces) == 0:
         return [], [], None, None, 0.0
 

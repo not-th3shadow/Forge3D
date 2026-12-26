@@ -93,18 +93,28 @@ No horizontal mirroring is applied during preprocessing.
   - First cold load from disk: **52.44s** (`4,918.5 MiB` VRAM resident); OS page-cached reloads: **~22.0–22.8s**.
   - Typical peak VRAM on RTX 4070 Ti SUPER: **5.3–5.8 GiB** (`Balanced` `256³` / `High` `380³`).
 
-## 6. Phase 3 Local Vision-Language Model Setup (Awaiting User Approval — NOT Downloaded)
+## 6. Phase 3 Local Vision-Language Model Setup
 
-### Selected Primary Runtime: `llama.cpp` Windows CUDA 12.4 + `Qwen/Qwen3-VL-8B-Instruct-GGUF`
+### Option A Evaluated: Local `Qwen4-35B-A3B-Uncensored-GGUF` (`AD-IQ2_XS`) Reuse + F16 `mmproj`
+- **Installed (user-authorized, 2026-12-26)**: `H:\Forge3D\Models\AtomicChat\Qwen4-35B-A3B-Uncensored-GGUF\mmproj-Qwen4-35B-A3B-F16.gguf` — `899,283,104` B (`857.6 MiB`), SHA-256 `2cbab98319622627295d8bc182e79e504e5417c868633119fe1c0037561f1855`, GGUF v3 (`334` tensors, `26` kv entries).
+- **Reuses (read-only)**: `D:\llama.cpp\llama-server.exe` (`b13718`, CUDA 12.4) and `D:\models\Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-00001/00002-of-00002.gguf`. User OpenCode config and port `8081` are untouched.
+- **Dedicated Forge3D profile**: Ephemeral `127.0.0.1` port + 256-bit random `--api-key`, `-c 16384`, `--parallel 1`, `--no-webui`, `--no-mmproj-offload` (auto-selected on tight 16 GB VRAM), `--load-mode mmap --lazy-mode on --reasoning off -fa on --cache-type-k q8_0 --cache-type-v q8_0 -b 1024 -ub 256 --jinja`, `temperature=0.1`, `presence_penalty=0.0`.
+- **Optional external server adapter**: `ExternalOpenAIVisionBackend` (`external_openai_local`) allows connecting to an already-running loopback `/v1` server without modifying or terminating it.
+- **Measured Outcome**: `100%` JSON validity and fast load (`7.0s` warm), **but not recommended for production QA** (`15.09 GiB` peak VRAM, `29.10 GiB` / `31.84 GiB` system RAM, missed duplicated gemstone & fused fingers, and produced high-confidence hallucinations). See `TESTING.md` §4.
+
+### Installed & Evaluated Primary Model: `Qwen/Qwen3-VL-8B-Instruct-GGUF` (`Q8_0` + `F16 mmproj`)
+- **Installed (user-authorized, 2026-12-26)**: `H:\Forge3D\Models\Qwen\Qwen3-VL-8B-Instruct-GGUF\` — **`9.19 GiB`** (`9,868,549,280` bytes), SHA-256 & GGUF v3 verified (`install_manifest.json` written).
+  - `Qwen3VL-8B-Instruct-Q8_0.gguf` — `8,709,519,456` B (`8.11 GiB`), SHA-256 `0d264b3941185d00a74f75c4245521dae088ff1efc90ab8d1754e83f5844adb0`, GGUF v3 (`399` tensors, `30` kv entries)
+  - `mmproj-Qwen3VL-8B-Instruct-F16.gguf` — `1,159,029,824` B (`1.08 GiB`), SHA-256 `ca524100ebf825c9a870db1c580d03879e0da0ab2541697e2458e64891cf9d38`, GGUF v3 (`352` tensors, `23` kv entries)
+- **Runtime Reused (read-only)**: `D:\llama.cpp\llama-server.exe` (`b13718`, CUDA 12.4) — no extra runtime zip download required.
 - **Why not `Qwen3-VL-8B-Instruct-FP8`?** Verified directly on this host that `transformers 5.27.1`'s `FineGrainedFP8` backend fails with `ModuleNotFoundError: No module named 'triton'` and attempts an online Hub kernel download (`kernels-community/finegrained-fp8`).
-- **Why `llama.cpp` GGUF?** Prebuilt official Windows CUDA binaries (zero Triton/MSVC compilation), strict `127.0.0.1` offline execution with random 256-bit `--api-key`, near-lossless `Q8_0` LLM + unquantized `F16` vision encoder (`mmproj`), native multi-image input, and `json_schema` structured output.
-- **Total download for recommended configuration (`Q8_0 + F16 mmproj + runtime`)**: **`9.92 GiB`** (`10,652,396,288` bytes) — **NOT downloaded yet**.
+- **Measured Footprint (RTX 4070 Ti SUPER 16 GB / 32 GB RAM)**:
+  - Single-shot v2 (`-c 16384`, default `mmap`, `mmproj_offload=True`): peak VRAM `13,539 MiB` (`2,523 MiB` free), `llama-server` RSS `8.32 GiB`, peak host RAM `27.04 GiB`, single-image plain-text inference `0.57–0.73s` (`4.94s` warm load).
+  - Observe-Then-Compare `obs_v2` (`-c 16384`, default `mmap`): peak VRAM `14,660 MiB` (`1,402 MiB` free), `llama-server` RSS `8.32 GiB`, peak host RAM `31.38 GiB` (`98.5%` — triggered memory mitigation).
+  - **Observe-Then-Compare `obs_v3` (`-c 16384`, `--load-mode none`, `mmproj_offload=True`, PIL `.close()`, single mesh preload, `gc.collect()` safeguard)**: post-load `llama-server` RSS **`1.25 GiB`** (peaked at `9.46 GiB` over sustained 13-run session), **peak host RAM `22.62 GiB` (`72.7%`, `8.48 GiB` free)**, swap flat (`1.06–1.07 GiB`), **peak VRAM `14,301 MiB` (`1,761 MiB` free)**, `2.90s` warm load, clean shutdown (`3,017 MiB` VRAM, `12.88 GiB` host RAM, `0` orphans).
+  - **Hybrid Inspection `obs_v5` (Tier-3 frozen 37m40s session, `17` unique assets, `220` Stage 1 obs)**: post-load `llama-server` RSS **`1.25 GiB`** (peak `9.47 GiB`), **peak host RAM `23.21 GiB` (`74.6%`, `7.89 GiB` free)**, swap flat (`1.01 GiB`), peak VRAM `14,462 MiB` (`1,600 MiB` free), mean Stage 1 **`8.56s/img`**, clean shutdown (`2,189 MiB` VRAM, `12.05 GiB` host RAM, `0` orphans).
 - **License**: Apache 2.0 (`Qwen3-VL`), MIT (`llama.cpp`, CUDA redistributables follow NVIDIA CUDA EULA).
-- **Exact Manifest (destination under `H:\Forge3D\Models\`)**:
-  - `Qwen/Qwen3-VL-8B-Instruct-GGUF/Qwen3VL-8B-Instruct-Q8_0.gguf` — `8,709,519,456` B (`8.11 GiB`), SHA-256 `0d264b3941185d00a74f75c4245521dae088ff1efc90ab8d1754e83f5844adb0`
-  - `Qwen/Qwen3-VL-8B-Instruct-GGUF/mmproj-Qwen3VL-8B-Instruct-F16.gguf` — `1,159,029,824` B (`1.08 GiB`), SHA-256 `ca524100ebf825c9a870db1c580d03879e0da0ab2541697e2458e64891cf9d38`
-  - `runtime/llama_cpp_bin/llama-b13718-bin-win-cuda-12.4-x64.zip` — `392,403,381` B (`374.2 MiB`), SHA-256 `bef620e2868ccc8826c800d74545df261291cd049a501afc9ce07708d61ca49e`
-  - `runtime/llama_cpp_bin/cudart-llama-bin-win-cuda-12.4-x64.zip` — `391,443,627` B (`373.3 MiB`), SHA-256 `8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6`
+- *(Optional standalone runtime zips, not downloaded)*: `llama-b13718-bin-win-cuda-12.4-x64.zip` (`374.2 MiB`), `cudart-llama-bin-win-cuda-12.4-x64.zip` (`373.3 MiB`).
 - **Alternative Options**:
   - Lighter 8B (`Q4_K_M` + `F16 mmproj`): `5.76 GiB` weights (~`7.0–8.5 GiB` VRAM)
   - Compact 4B (`Q8_0` + `F16 mmproj`): `4.77 GiB` weights (~`6.0–7.0 GiB` VRAM)

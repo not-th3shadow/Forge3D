@@ -15,7 +15,9 @@ RENDERS_DIR = PROJECT_DIR / "renders"
 ARTIFACT_COPY = Path(
     r"C:\Users\Dylan\.gemini\antigravity\brain\13926658-f22a-4b2e-a36e-0a201288701d\phase2_clay_comparison_grid.png"
 )
-BLENDER_EXE = Path(r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe")
+import shutil
+
+BLENDER_EXE = Path(shutil.which("blender") or r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe")
 TILE_SIZE = 384
 
 _BLENDER_RENDER_CODE = r"""

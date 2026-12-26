@@ -115,12 +115,16 @@ class AppSettings(BaseModel):
     preferred_blender_mode: Literal["live", "background"] = Field(default="background")
     gpu_vram_budget_mb: int = Field(default=14500, ge=2048, le=131072)
     gpu_vram_reserve_mb: int = Field(default=2048, ge=512, le=16384)
-    vision_backend_type: Literal["llamacpp_local", "transformers_vision_local"] = Field(default="llamacpp_local")
+    vision_backend_type: Literal["llamacpp_local", "transformers_vision_local", "external_openai_local"] = Field(
+        default="llamacpp_local"
+    )
     default_vision_model: str = Field(default="qwen3-vl-8b-gguf-q8")
     auto_unload_vision_model: bool = Field(default=False)
     llama_server_path: str = Field(default="")
     llama_server_url: str = Field(default="")
     llama_server_api_key: str = Field(default="")
+    external_vision_endpoint: str = Field(default="http://127.0.0.1:8081/v1")
+    external_vision_model: str = Field(default="local/qwen4")
     vision_worker_python: str = Field(default="")
     auto_checkpoint_steps: bool = Field(default=True)
     window_geometry_b64: str = Field(default="")

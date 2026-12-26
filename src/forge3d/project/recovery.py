@@ -24,12 +24,18 @@ logger = logging.getLogger(__name__)
 class ProjectRecoveryReport:
     interrupted_jobs: list[JobRecord] = field(default_factory=list)
     unregistered_raw_meshes: list[Path] = field(default_factory=list)
+    incomplete_refinement_runs: list[dict[str, Any]] = field(default_factory=list)
     active_model_missing: bool = False
     suggested_active_rel_path: str = ""
 
     @property
     def has_recoverable_items(self) -> bool:
-        return bool(self.interrupted_jobs or self.unregistered_raw_meshes or self.active_model_missing)
+        return bool(
+            self.interrupted_jobs
+            or self.unregistered_raw_meshes
+            or self.incomplete_refinement_runs
+            or self.active_model_missing
+        )
 
     def summary_text(self) -> str:
         parts: list[str] = []
@@ -37,6 +43,8 @@ class ProjectRecoveryReport:
             parts.append(f"{len(self.interrupted_jobs)} interrupted job(s)")
         if self.unregistered_raw_meshes:
             parts.append(f"{len(self.unregistered_raw_meshes)} unregistered candidate mesh(es)")
+        if self.incomplete_refinement_runs:
+            parts.append(f"{len(self.incomplete_refinement_runs)} incomplete refinement transaction(s)")
         if self.active_model_missing and self.suggested_active_rel_path:
             parts.append(f"active model pointer repair ({Path(self.suggested_active_rel_path).name})")
         return ", ".join(parts) if parts else "No recovery items found."
@@ -76,6 +84,43 @@ def scan_project_for_recovery(project: ProjectManager) -> ProjectRecoveryReport:
     if not active_ok and all_raw_glbs:
         report.active_model_missing = True
         report.suggested_active_rel_path = str(all_raw_glbs[-1].relative_to(project.root_dir))
+
+    # Scan incomplete Phase 4A refinement transactions in SQLite and sandbox state.json journals
+    non_terminal_states = {"running", "prepared", "executing", "reinspecting", "committing", "rolling_back"}
+    seen_run_ids: set[str] = set()
+    for run in project.db.list_refinement_runs(limit=200):
+        if str(run.get("status", "")).lower() in non_terminal_states:
+            rid = str(run.get("id", ""))
+            seen_run_ids.add(rid)
+            report.incomplete_refinement_runs.append(
+                {
+                    "run_id": rid,
+                    "source": "sqlite",
+                    "status": str(run.get("status", "")),
+                    "original_mesh_path": str(run.get("original_mesh_path", "")),
+                }
+            )
+    work_dir = project.refinement_work_dir
+    if work_dir.exists():
+        for state_file in sorted(work_dir.glob("*/state.json")):
+            try:
+                state = json.loads(state_file.read_text(encoding="utf-8"))
+                rid = str(state.get("run_id") or state_file.parent.name)
+                tx_state = str(state.get("active_tx_state") or "").lower()
+                run_status = str(state.get("run_status") or "").lower()
+                if (tx_state in non_terminal_states or run_status in non_terminal_states) and rid not in seen_run_ids:
+                    seen_run_ids.add(rid)
+                    report.incomplete_refinement_runs.append(
+                        {
+                            "run_id": rid,
+                            "source": "journal",
+                            "status": run_status or tx_state,
+                            "state_file": str(state_file),
+                            "original_mesh_path": str(state.get("original_mesh_path", "")),
+                        }
+                    )
+            except Exception as exc:
+                logger.warning("Could not read refinement journal %s: %s", state_file, exc)
 
     return report
 
@@ -142,14 +187,21 @@ def apply_project_recovery(project: ProjectManager, report: ProjectRecoveryRepor
         project.save()
         repaired_active = True
 
-    if recovered_candidates or updated_jobs or repaired_active:
+    recovered_refinements: list[dict[str, Any]] = []
+    if rep.incomplete_refinement_runs:
+        from forge3d.refinement.sandbox import recover_incomplete_refinement_runs
+
+        recovered_refinements = recover_incomplete_refinement_runs(project)
+
+    if recovered_candidates or updated_jobs or repaired_active or recovered_refinements:
         project.record_operation(
             OperationRecord(
                 tool_name="project_recovery",
                 status="ok",
                 summary=(
                     f"Recovered {len(recovered_candidates)} candidate(s), "
-                    f"reconciled {len(updated_jobs)} interrupted job(s)"
+                    f"reconciled {len(updated_jobs)} interrupted job(s), "
+                    f"recovered {len(recovered_refinements)} refinement transaction(s)"
                     + (", repaired active model path" if repaired_active else "")
                 ),
             )
@@ -158,5 +210,6 @@ def apply_project_recovery(project: ProjectManager, report: ProjectRecoveryRepor
     return {
         "recovered_candidates": recovered_candidates,
         "updated_jobs": updated_jobs,
+        "recovered_refinements": recovered_refinements,
         "repaired_active_model": repaired_active,
     }

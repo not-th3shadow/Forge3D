@@ -101,11 +101,67 @@ CREATE TABLE IF NOT EXISTS inspections (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS refinement_runs (
+    id TEXT PRIMARY KEY,
+    project_name TEXT NOT NULL DEFAULT '',
+    original_mesh_path TEXT NOT NULL DEFAULT '',
+    original_sha256 TEXT NOT NULL DEFAULT '',
+    final_mesh_path TEXT NOT NULL DEFAULT '',
+    final_sha256 TEXT NOT NULL DEFAULT '',
+    approval_mode TEXT NOT NULL DEFAULT 'suggest_only',
+    status TEXT NOT NULL DEFAULT 'running',
+    total_steps INTEGER NOT NULL DEFAULT 0,
+    accepted_steps INTEGER NOT NULL DEFAULT 0,
+    rejected_steps INTEGER NOT NULL DEFAULT 0,
+    rollback_count INTEGER NOT NULL DEFAULT 0,
+    recovery_count INTEGER NOT NULL DEFAULT 0,
+    wall_seconds REAL NOT NULL DEFAULT 0.0,
+    peak_rss_mb REAL NOT NULL DEFAULT 0.0,
+    sandbox_disk_mb REAL NOT NULL DEFAULT 0.0,
+    summary_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS refinement_steps (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    step_index INTEGER NOT NULL DEFAULT 0,
+    cluster_id TEXT NOT NULL DEFAULT '',
+    defect_class TEXT NOT NULL DEFAULT '',
+    evidence_tier TEXT NOT NULL DEFAULT '',
+    evidence_quality TEXT NOT NULL DEFAULT '',
+    localization_class TEXT NOT NULL DEFAULT '',
+    operation_name TEXT NOT NULL DEFAULT '',
+    risk_tier TEXT NOT NULL DEFAULT '',
+    params_json TEXT NOT NULL DEFAULT '{}',
+    tx_state TEXT NOT NULL DEFAULT 'prepared',
+    verdict TEXT NOT NULL DEFAULT 'pending',
+    blocking_reasons_json TEXT NOT NULL DEFAULT '[]',
+    rejection_reasons_json TEXT NOT NULL DEFAULT '[]',
+    rollback_reason TEXT NOT NULL DEFAULT '',
+    attempt_number INTEGER NOT NULL DEFAULT 1,
+    pre_checkpoint_path TEXT NOT NULL DEFAULT '',
+    post_checkpoint_path TEXT NOT NULL DEFAULT '',
+    metrics_before_json TEXT NOT NULL DEFAULT '{}',
+    metrics_after_json TEXT NOT NULL DEFAULT '{}',
+    protected_eval_json TEXT NOT NULL DEFAULT '{}',
+    operation_ms REAL NOT NULL DEFAULT 0.0,
+    render_ms REAL NOT NULL DEFAULT 0.0,
+    eval_ms REAL NOT NULL DEFAULT 0.0,
+    rollback_ms REAL NOT NULL DEFAULT 0.0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_ops_created ON operations(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_chk_created ON checkpoints(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_gen_created ON generations(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_insp_created ON inspections(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_refrun_created ON refinement_runs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_refstep_run ON refinement_steps(run_id, step_index ASC);
+CREATE INDEX IF NOT EXISTS idx_refstep_created ON refinement_steps(created_at DESC);
 """
 
 
@@ -373,4 +429,156 @@ class ProjectDatabase:
             rows = self._conn.execute(
                 "SELECT * FROM inspections ORDER BY created_at DESC LIMIT ?", (limit,)
             ).fetchall()
+        return [dict(r) for r in rows]
+
+    # --- Phase 4A Refinement Runs & Steps ---
+    def upsert_refinement_run(self, record: dict) -> None:
+        now = utc_now_iso()
+        created = str(record.get("created_at") or now)
+        updated = str(record.get("updated_at") or now)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO refinement_runs (
+                    id, project_name, original_mesh_path, original_sha256,
+                    final_mesh_path, final_sha256, approval_mode, status,
+                    total_steps, accepted_steps, rejected_steps, rollback_count,
+                    recovery_count, wall_seconds, peak_rss_mb, sandbox_disk_mb,
+                    summary_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    project_name=excluded.project_name,
+                    original_mesh_path=excluded.original_mesh_path,
+                    original_sha256=excluded.original_sha256,
+                    final_mesh_path=excluded.final_mesh_path,
+                    final_sha256=excluded.final_sha256,
+                    approval_mode=excluded.approval_mode,
+                    status=excluded.status,
+                    total_steps=excluded.total_steps,
+                    accepted_steps=excluded.accepted_steps,
+                    rejected_steps=excluded.rejected_steps,
+                    rollback_count=excluded.rollback_count,
+                    recovery_count=excluded.recovery_count,
+                    wall_seconds=excluded.wall_seconds,
+                    peak_rss_mb=excluded.peak_rss_mb,
+                    sandbox_disk_mb=excluded.sandbox_disk_mb,
+                    summary_json=excluded.summary_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    str(record["id"]),
+                    str(record.get("project_name", "")),
+                    str(record.get("original_mesh_path", "")),
+                    str(record.get("original_sha256", "")),
+                    str(record.get("final_mesh_path", "")),
+                    str(record.get("final_sha256", "")),
+                    str(record.get("approval_mode", "suggest_only")),
+                    str(record.get("status", "running")),
+                    int(record.get("total_steps", 0)),
+                    int(record.get("accepted_steps", 0)),
+                    int(record.get("rejected_steps", 0)),
+                    int(record.get("rollback_count", 0)),
+                    int(record.get("recovery_count", 0)),
+                    float(record.get("wall_seconds", 0.0)),
+                    float(record.get("peak_rss_mb", 0.0)),
+                    float(record.get("sandbox_disk_mb", 0.0)),
+                    str(record.get("summary_json", "{}")),
+                    created,
+                    updated,
+                ),
+            )
+            self._conn.commit()
+
+    def get_refinement_run(self, run_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM refinement_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_refinement_runs(self, limit: int = 100) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM refinement_runs ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_refinement_step(self, record: dict) -> None:
+        now = utc_now_iso()
+        created = str(record.get("created_at") or now)
+        updated = str(record.get("updated_at") or now)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO refinement_steps (
+                    id, run_id, step_index, cluster_id, defect_class,
+                    evidence_tier, evidence_quality, localization_class,
+                    operation_name, risk_tier, params_json, tx_state, verdict,
+                    blocking_reasons_json, rejection_reasons_json, rollback_reason,
+                    attempt_number, pre_checkpoint_path, post_checkpoint_path,
+                    metrics_before_json, metrics_after_json, protected_eval_json,
+                    operation_ms, render_ms, eval_ms, rollback_ms, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    tx_state=excluded.tx_state,
+                    verdict=excluded.verdict,
+                    blocking_reasons_json=excluded.blocking_reasons_json,
+                    rejection_reasons_json=excluded.rejection_reasons_json,
+                    rollback_reason=excluded.rollback_reason,
+                    attempt_number=excluded.attempt_number,
+                    pre_checkpoint_path=excluded.pre_checkpoint_path,
+                    post_checkpoint_path=excluded.post_checkpoint_path,
+                    metrics_before_json=excluded.metrics_before_json,
+                    metrics_after_json=excluded.metrics_after_json,
+                    protected_eval_json=excluded.protected_eval_json,
+                    operation_ms=excluded.operation_ms,
+                    render_ms=excluded.render_ms,
+                    eval_ms=excluded.eval_ms,
+                    rollback_ms=excluded.rollback_ms,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    str(record["id"]),
+                    str(record["run_id"]),
+                    int(record.get("step_index", 0)),
+                    str(record.get("cluster_id", "")),
+                    str(record.get("defect_class", "")),
+                    str(record.get("evidence_tier", "")),
+                    str(record.get("evidence_quality", "")),
+                    str(record.get("localization_class", "")),
+                    str(record.get("operation_name", "")),
+                    str(record.get("risk_tier", "")),
+                    str(record.get("params_json", "{}")),
+                    str(record.get("tx_state", "prepared")),
+                    str(record.get("verdict", "pending")),
+                    str(record.get("blocking_reasons_json", "[]")),
+                    str(record.get("rejection_reasons_json", "[]")),
+                    str(record.get("rollback_reason", "")),
+                    int(record.get("attempt_number", 1)),
+                    str(record.get("pre_checkpoint_path", "")),
+                    str(record.get("post_checkpoint_path", "")),
+                    str(record.get("metrics_before_json", "{}")),
+                    str(record.get("metrics_after_json", "{}")),
+                    str(record.get("protected_eval_json", "{}")),
+                    float(record.get("operation_ms", 0.0)),
+                    float(record.get("render_ms", 0.0)),
+                    float(record.get("eval_ms", 0.0)),
+                    float(record.get("rollback_ms", 0.0)),
+                    created,
+                    updated,
+                ),
+            )
+            self._conn.commit()
+
+    def list_refinement_steps(self, run_id: str | None = None, limit: int = 500) -> list[dict]:
+        with self._lock:
+            if run_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM refinement_steps WHERE run_id = ? ORDER BY step_index ASC, created_at ASC LIMIT ?",
+                    (run_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM refinement_steps ORDER BY created_at DESC LIMIT ?", (limit,)
+                ).fetchall()
         return [dict(r) for r in rows]

@@ -18,6 +18,7 @@ from forge3d.inspection.regions import build_default_geometric_regions, project_
 from forge3d.inspection.renderer import CORE_ORTHO_VIEWS, InspectionRenderConfig, render_inspection_for_mesh
 from forge3d.inspection.schemas import InspectionReport
 from forge3d.inspection.scoring import compute_quality_scorecard
+from forge3d.blender.detector import resolve_blender_executable
 
 OUT_ROOT = Path(r"C:\Users\Dylan\.gemini\antigravity\brain\aef7a2ff-d318-4e6a-b6fe-bfb2813b5fb9\scratch\readonly_audit")
 
@@ -32,7 +33,7 @@ PROJECT_SPECS = [
 def main() -> int:
     settings = AppSettings.load()
     projects_root = Path(settings.default_projects_dir)
-    blender_exe = settings.blender_executable or r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe"
+    blender_exe = settings.blender_executable or resolve_blender_executable()
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
     summary_rows = []
 

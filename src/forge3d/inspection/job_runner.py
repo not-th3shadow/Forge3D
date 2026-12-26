@@ -15,6 +15,11 @@ from forge3d.core.models import AssetCategory
 from forge3d.diagnostics.watchdog import log_stage
 from forge3d.inspection.comparison import compare_references_to_renders, comparison_to_findings
 from forge3d.inspection.geometry import GeometryCheckConfig, geometry_result_to_findings, inspect_mesh_geometry
+from forge3d.inspection.hybrid import (
+    build_evidence_driven_crops,
+    extract_deterministic_visual_candidates,
+    fuse_hybrid_evidence,
+)
 from forge3d.inspection.regions import build_default_geometric_regions, project_bbox_to_3d_surface
 from forge3d.inspection.renderer import (
     CORE_ORTHO_VIEWS,
@@ -160,10 +165,10 @@ class InspectionJobWorker(QThread):
                 )
             )
 
-            if self.mode in ("reference_comparison", "full"):
+            if self.mode in ("reference_comparison", "quick_deterministic", "standard_hybrid", "deep_comprehensive", "full"):
                 self._check_cancel()
                 if self.blender_executable and Path(self.blender_executable).exists():
-                    views = list(STANDARD_VIEWS) if self.mode == "full" else list(CORE_ORTHO_VIEWS)
+                    views = list(STANDARD_VIEWS) if self.mode in ("full", "deep_comprehensive") else list(CORE_ORTHO_VIEWS)
                     rcfg = InspectionRenderConfig(
                         views=views,
                         passes=["clay", "silhouette", "depth", "normal"],
@@ -190,7 +195,7 @@ class InspectionJobWorker(QThread):
 
                 if render_res is not None and ref_paths:
                     self._check_cancel()
-                    self.stage_changed.emit("Comparing silhouettes & asymmetry against references…", 2, total_steps)
+                    self.stage_changed.emit("Comparing silhouettes, openings & asymmetry against references…", 2, total_steps)
                     overlay_dir = eff_cache / render_res.cache_key / "overlays"
                     with log_stage(logger, "inspect_ref_comparison", self.mesh_path.name):
                         comp = compare_references_to_renders(
@@ -219,29 +224,76 @@ class InspectionJobWorker(QThread):
                 elif not ref_paths:
                     notes.append("No reference images found in project; silhouette comparison skipped.")
 
-            if self.mode == "full":
+            if self.mode in ("standard_hybrid", "deep_comprehensive", "full"):
                 self._check_cancel()
+                tier = "deep_comprehensive" if self.mode == "deep_comprehensive" else "standard_hybrid"
                 if self.vision_inspector is not None and self.vision_model_entry is not None and self.models_dir is not None:
-                    self.stage_changed.emit("Running local AI vision-language inspection…", 3, total_steps)
+                    self.stage_changed.emit(f"Running local AI hybrid inspection ({tier})…", 3, total_steps)
                     try:
-                        v_out = self.vision_inspector.inspect_asset(
-                            entry=self.vision_model_entry,
-                            models_dir=self.models_dir,
-                            category=self.category,
-                            reference_paths=ref_paths,
-                            render_result=render_res,
-                            mesh_path=self.mesh_path,
-                            geometry_summary=geo,
-                            gpu_manager=self.gpu_manager,
-                            cancel_event=self._cancel_event,
-                        )
+                        oc_fn = getattr(self.vision_inspector, "inspect_asset_observe_compare", None)
+                        if callable(oc_fn) and render_res is not None:
+                            cv_cands = extract_deterministic_visual_candidates(comp, render_res)
+                            hyb_cache = eff_cache / render_res.cache_key / "observe_compare"
+                            ev_crops = build_evidence_driven_crops(
+                                category=self.category,
+                                reference_paths=ref_paths,
+                                render_result=render_res,
+                                output_dir=hyb_cache / "regional_crops",
+                                comparison=comp,
+                                candidates=cv_cands,
+                                tier=tier,  # type: ignore[arg-type]
+                            )
+                            v_out = oc_fn(
+                                entry=self.vision_model_entry,
+                                models_dir=self.models_dir,
+                                category=self.category,
+                                reference_paths=ref_paths,
+                                render_result=render_res,
+                                mesh_path=self.mesh_path,
+                                geometry_summary=geo,
+                                comparison=comp,
+                                blender_executable=self.blender_executable,
+                                cache_dir=hyb_cache,
+                                gpu_manager=self.gpu_manager,
+                                enable_closeup_renders=bool(self.blender_executable) and tier == "deep_comprehensive",
+                                custom_crop_specs=ev_crops,
+                                cancel_event=self._cancel_event,
+                                progress_cb=lambda m: self.stage_changed.emit(m, 3, total_steps),
+                            )
+                            geo_only = [f for f in findings if f.detection_method and f.source_type.value == "measured_geometry"]
+                            hyb = fuse_hybrid_evidence(
+                                tier=tier,  # type: ignore[arg-type]
+                                geometry_findings=geo_only,
+                                comparison=comp,
+                                render_result=render_res,
+                                reference_paths=ref_paths,
+                                mesh_path=self.mesh_path,
+                                vlm_findings=v_out.findings,
+                                vision_backend=getattr(self.vision_inspector, "backend", None),
+                                probe_dir=hyb_cache / "cv_probes",
+                                cancel_event=self._cancel_event,
+                            )
+                            findings = hyb.findings
+                            notes.append(hyb.summary)
+                        else:
+                            v_out = self.vision_inspector.inspect_asset(
+                                entry=self.vision_model_entry,
+                                models_dir=self.models_dir,
+                                category=self.category,
+                                reference_paths=ref_paths,
+                                render_result=render_res,
+                                mesh_path=self.mesh_path,
+                                geometry_summary=geo,
+                                gpu_manager=self.gpu_manager,
+                                cancel_event=self._cancel_event,
+                            )
+                            findings.extend(v_out.findings)
                         vision_status = "completed"
                         vision_model_id = v_out.model_id
                         vision_backend_id = v_out.backend_id
                         vision_load_s = v_out.load_seconds
                         vision_infer_s = v_out.inference_seconds
                         vision_peak_vram = v_out.peak_vram_mb
-                        findings.extend(v_out.findings)
                         if v_out.regions:
                             regions.extend(v_out.regions)
                     except InterruptedError:

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import struct
 import threading
 import time
 from collections import defaultdict
@@ -45,6 +47,171 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def inspect_glb_attributes(path: Path) -> dict[str, Any]:
+    """Read GLB JSON header chunk to detect vertex attributes without decoding buffers."""
+    info: dict[str, Any] = {
+        "has_normals": False,
+        "has_uvs": False,
+        "mesh_count": 0,
+        "primitive_count": 0,
+        "file_size_bytes": 0,
+    }
+    if not path.exists():
+        return info
+    info["file_size_bytes"] = int(path.stat().st_size)
+    if path.suffix.lower() != ".glb":
+        return info
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(20)
+            if len(header) < 20:
+                return info
+            magic = header[:4]
+            _ver = struct.unpack("<I", header[4:8])[0]
+            _total_len = struct.unpack("<I", header[8:12])[0]
+            chunk_len = struct.unpack("<I", header[12:16])[0]
+            chunk_type = header[16:20]
+            if magic != b"glTF" or chunk_type != b"JSON" or chunk_len > 32 * 1024 * 1024:
+                return info
+            raw_json = fh.read(chunk_len)
+        gltf = json.loads(raw_json.decode("utf-8"))
+        meshes = gltf.get("meshes") or []
+        info["mesh_count"] = len(meshes)
+        prims = 0
+        has_n = False
+        has_uv = False
+        for m in meshes:
+            for pr in (m.get("primitives") or []):
+                prims += 1
+                attrs = pr.get("attributes") or {}
+                if "NORMAL" in attrs:
+                    has_n = True
+                if any(k.startswith("TEXCOORD_") for k in attrs):
+                    has_uv = True
+        info["primitive_count"] = prims
+        info["has_normals"] = has_n
+        info["has_uvs"] = has_uv
+    except Exception as exc:
+        logger.debug("Could not parse GLB attributes for %s: %s", path, exc)
+    return info
+
+
+def load_per_object_raw_meshes(path: Path) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    """Load GLB/OBJ/STL preserving separate mesh objects and raw indices (zero SciPy)."""
+    scene_or_mesh = trimesh.load(str(path), force="scene", process=False)
+    items: list[tuple[str, np.ndarray, np.ndarray]] = []
+
+    def _collect(name: str, geom: trimesh.Trimesh, xform: np.ndarray) -> None:
+        if len(geom.vertices) == 0 or len(geom.faces) == 0:
+            return
+        v = np.asarray(geom.vertices, dtype=np.float64)
+        if not np.allclose(xform, np.eye(4)):
+            v = v @ xform[:3, :3].T + xform[:3, 3]
+        f = np.asarray(geom.faces, dtype=np.int64)
+        items.append((name, v, f))
+
+    if isinstance(scene_or_mesh, trimesh.Scene):
+        if scene_or_mesh.graph and scene_or_mesh.graph.nodes_geometry:
+            for node_name in scene_or_mesh.graph.nodes_geometry:
+                xf, gname = scene_or_mesh.graph[node_name]
+                geom = scene_or_mesh.geometry.get(gname)
+                if isinstance(geom, trimesh.Trimesh):
+                    _collect(str(node_name), geom, np.asarray(xf, dtype=np.float64))
+        else:
+            for gname, geom in scene_or_mesh.geometry.items():
+                if isinstance(geom, trimesh.Trimesh):
+                    _collect(str(gname), geom, np.eye(4, dtype=np.float64))
+    elif isinstance(scene_or_mesh, trimesh.Trimesh):
+        _collect("mesh_0", scene_or_mesh, np.eye(4, dtype=np.float64))
+    return items
+
+
+def _compute_geometric_topology(
+    per_obj_meshes: list[tuple[str, np.ndarray, np.ndarray]],
+    eps: float = 1e-6,
+    valid_coords: bool = True,
+    global_max_dim: float = 1.0,
+) -> dict[str, Any]:
+    """Compute true geometric topology by welding coincident positions WITHIN each object only.
+
+    Never welds across separate objects and never alters the raw rendering vertex list.
+    """
+    if not per_obj_meshes or not valid_coords:
+        return {
+            "geometric_vertex_count": sum(len(v) for _, v, _ in per_obj_meshes),
+            "geometric_non_manifold_edge_count": 0,
+            "geometric_boundary_edge_count": 0,
+            "geometric_boundary_loop_count": 0,
+            "geometric_disconnected_components": 0,
+            "geometric_small_floater_count": 0,
+            "geometric_inconsistent_normal_edge_count": 0,
+            "geometric_watertight": None,
+        }
+
+    g_verts_parts: list[np.ndarray] = []
+    g_faces_parts: list[np.ndarray] = []
+    v_off = 0
+    for _name, v, f in per_obj_meshes:
+        if len(v) == 0 or len(f) == 0:
+            continue
+        q = np.floor(v / eps + 0.5).astype(np.int64)
+        # Lexicographical sort to find unique quantized positions per object in O(V log V)
+        order = np.lexsort((q[:, 2], q[:, 1], q[:, 0]))
+        qs = q[order]
+        is_new = np.empty(len(qs), dtype=bool)
+        is_new[0] = True
+        is_new[1:] = np.any(qs[1:] != qs[:-1], axis=1)
+        group_ids = np.cumsum(is_new) - 1
+        inv = np.empty(len(v), dtype=np.int64)
+        inv[order] = group_ids
+        uniq_pos = np.empty((int(group_ids[-1]) + 1, 3), dtype=np.float64)
+        uniq_pos[group_ids[is_new]] = v[order[is_new]]
+
+        f_remapped = inv[f]
+        # Exclude triangles that collapsed strictly due to quantization
+        non_deg = (
+            (f_remapped[:, 0] != f_remapped[:, 1])
+            & (f_remapped[:, 1] != f_remapped[:, 2])
+            & (f_remapped[:, 0] != f_remapped[:, 2])
+        )
+        g_verts_parts.append(uniq_pos)
+        if np.any(non_deg):
+            g_faces_parts.append(f_remapped[non_deg] + v_off)
+        v_off += len(uniq_pos)
+
+    if not g_verts_parts or not g_faces_parts:
+        return {
+            "geometric_vertex_count": 0,
+            "geometric_non_manifold_edge_count": 0,
+            "geometric_boundary_edge_count": 0,
+            "geometric_boundary_loop_count": 0,
+            "geometric_disconnected_components": 0,
+            "geometric_small_floater_count": 0,
+            "geometric_inconsistent_normal_edge_count": 0,
+            "geometric_watertight": False,
+        }
+
+    gv = np.vstack(g_verts_parts)
+    gf = np.vstack(g_faces_parts)
+    _ue, g_nm, g_bd, g_bad_w, _nmf, _bdf, _bwf, g_bd_pairs = _edge_analysis(gf)
+    g_loops = _count_boundary_loops(g_bd_pairs)
+    e0 = gv[gf[:, 1]] - gv[gf[:, 0]]
+    e1 = gv[gf[:, 2]] - gv[gf[:, 0]]
+    g_areas = 0.5 * np.linalg.norm(np.cross(e0, e1), axis=1)
+    g_comps, g_floaters, _g_internal = _analyze_components(gv, gf, g_areas, True, global_max_dim)
+    g_wt = (g_nm == 0) and (g_bd == 0) and (len(gf) > 0)
+    return {
+        "geometric_vertex_count": int(len(gv)),
+        "geometric_non_manifold_edge_count": int(g_nm),
+        "geometric_boundary_edge_count": int(g_bd),
+        "geometric_boundary_loop_count": int(g_loops),
+        "geometric_disconnected_components": int(len(g_comps)),
+        "geometric_small_floater_count": int(g_floaters),
+        "geometric_inconsistent_normal_edge_count": int(g_bad_w),
+        "geometric_watertight": bool(g_wt),
+    }
 
 
 def load_combined_raw_mesh(path: Path) -> tuple[np.ndarray, np.ndarray, int, list[str]]:
@@ -661,6 +828,17 @@ def inspect_mesh_geometry(
     if valid_coords and cfg.check_curvature_spikes:
         abrupt_curv = _count_abrupt_curvature_edges(faces, face_normals, angle_deg=120.0)
 
+    glb_attrs = inspect_glb_attributes(target)
+    per_obj_meshes = load_per_object_raw_meshes(target)
+    geom_topo = _compute_geometric_topology(
+        per_obj_meshes,
+        eps=cfg.duplicate_quantize_eps,
+        valid_coords=valid_coords,
+        global_max_dim=max_dim,
+    )
+    render_v_cnt = int(len(verts))
+    seam_split_cnt = max(0, render_v_cnt - int(geom_topo["geometric_vertex_count"]))
+
     dur = time.monotonic() - t0
     return GeometryInspectionResult(
         mesh_path=str(target),
@@ -697,6 +875,19 @@ def inspect_mesh_geometry(
         high_aspect_triangle_count=high_ar_count,
         mean_polygon_density=round(mean_density, 2),
         max_local_density_ratio=round(max_density_ratio, 2),
+        render_vertex_count=render_v_cnt,
+        render_seam_split_vertex_count=seam_split_cnt,
+        geometric_vertex_count=int(geom_topo["geometric_vertex_count"]),
+        geometric_non_manifold_edge_count=int(geom_topo["geometric_non_manifold_edge_count"]),
+        geometric_boundary_edge_count=int(geom_topo["geometric_boundary_edge_count"]),
+        geometric_boundary_loop_count=int(geom_topo["geometric_boundary_loop_count"]),
+        geometric_disconnected_components=int(geom_topo["geometric_disconnected_components"]),
+        geometric_small_floater_count=int(geom_topo["geometric_small_floater_count"]),
+        geometric_inconsistent_normal_edge_count=int(geom_topo["geometric_inconsistent_normal_edge_count"]),
+        geometric_watertight=geom_topo["geometric_watertight"],
+        has_vertex_normals_attr=bool(glb_attrs["has_normals"]),
+        has_uv_attr=bool(glb_attrs["has_uvs"]),
+        file_size_bytes=int(glb_attrs["file_size_bytes"]),
         self_intersection_pair_count=si_pairs,
         thin_region_face_count=thin_count,
         abrupt_curvature_edge_count=abrupt_curv,

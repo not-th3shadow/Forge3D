@@ -31,6 +31,7 @@ PROJECT_SUBDIRS = (
     "checkpoints",
     "meshes/source",
     "meshes/generated_raw",
+    "meshes/refinement_work",
     "meshes/optimized",
     "renders",
     "exports",
@@ -73,6 +74,10 @@ class ProjectManager:
     @property
     def generated_raw_meshes_dir(self) -> Path:
         return self.root_dir / "meshes" / "generated_raw"
+
+    @property
+    def refinement_work_dir(self) -> Path:
+        return self.root_dir / "meshes" / "refinement_work"
 
     @property
     def optimized_meshes_dir(self) -> Path:
@@ -196,22 +201,33 @@ class ProjectManager:
                     found.append(p)
         return found
 
-    def prune_checkpoints(self, max_keep: int) -> int:
-        """Remove oldest checkpoints beyond retention count without touching active ones."""
+    def prune_checkpoints(self, max_keep: int, protected_paths: set[str] | None = None) -> int:
+        """Remove oldest checkpoints beyond retention count without ever deleting the only recoverable checkpoint."""
+        keep_count = max(1, int(max_keep))
         records = self.db.list_checkpoints(limit=1000)
-        if len(records) <= max_keep:
+        if len(records) <= keep_count:
             return 0
+        protected_norm = {str(Path(p).resolve()).lower() for p in (protected_paths or set()) if p}
         removed = 0
-        for rec in records[max_keep:]:
-            for path_str in (rec.blend_path, rec.preview_glb_path):
-                if path_str:
-                    p = Path(path_str)
-                    if p.exists() and self.checkpoints_dir in p.resolve().parents:
-                        try:
-                            p.unlink()
-                        except OSError:
-                            pass
+        remaining_recoverable = sum(1 for r in records if r.blend_path and Path(r.blend_path).exists())
+        for rec in records[keep_count:]:
+            # Never delete the sole recoverable checkpoint on disk
+            if remaining_recoverable <= 1 and rec.blend_path and Path(rec.blend_path).exists():
+                break
+            paths_to_check = [p for p in (rec.blend_path, rec.preview_glb_path) if p]
+            if any(str(Path(p).resolve()).lower() in protected_norm for p in paths_to_check):
+                continue
+            had_existing_blend = bool(rec.blend_path and Path(rec.blend_path).exists())
+            for path_str in paths_to_check:
+                p = Path(path_str)
+                if p.exists() and self.checkpoints_dir in p.resolve().parents:
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
             self.db.delete_checkpoint(rec.id)
+            if had_existing_blend:
+                remaining_recoverable -= 1
             removed += 1
         return removed
 

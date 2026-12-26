@@ -45,6 +45,8 @@ class LocalModelEntry(BaseModel):
     backend_id: str = "hy3dgen_local"
     pipeline_subfolder: str = ""
     checkpoint_rel_path: str = ""
+    external_checkpoint_path: str = ""
+    extra_launch_args: list[str] = Field(default_factory=list)
     config_rel_path: str = ""
     supports_guidance_scale: bool = True
     default_steps: int = 30
@@ -340,6 +342,62 @@ def get_model_catalog(models_dir: Path | None = None, gpu_vram_gb: float = 16.0)
         ),
         # --- Phase 3 Local Vision-Language Models & Runtimes ---
         LocalModelEntry(
+            model_id="qwen4-35b-a3b-local-mmproj",
+            display_name="Qwen4 35B-A3B Uncensored (Local Reuse + F16 mmproj)",
+            provider="AtomicChat / Qwen4 Community",
+            version="AD-IQ2_XS (external) + F16 mmproj",
+            description=(
+                "Reuses the user's existing local Qwen4-35B-A3B-Uncensored-AD-IQ2_XS GGUF shards "
+                "in D:\\models\\ paired with the matching FP16 vision projector stored inside Forge3D's model folder."
+            ),
+            repository="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+            source_url="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+            hf_repo_url="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+            supported_views=["multi-image"],
+            output_types=["Structured JSON Inspection Report"],
+            files=[
+                ModelFileSpec(
+                    rel_path="mmproj-Qwen4-35B-A3B-F16.gguf",
+                    url="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-F16.gguf",
+                    size_bytes=899283104,
+                    sha256="2cbab98319622627295d8bc182e79e504e5417c868633119fe1c0037561f1855",
+                ),
+            ],
+            estimated_download_gb=0.84,
+            estimated_vram_gb=13.8,
+            license_name="Apache 2.0",
+            license_url="https://www.apache.org/licenses/LICENSE-2.0",
+            license_notes="Apache 2.0 license. Reuses existing external weights without modifying them.",
+            windows_compatibility="Experimental — reuses D:\\llama.cpp\\llama-server.exe (CUDA 12.4, b13718)",
+            phase_available="Phase 3",
+            model_role="vision",
+            installable_in_current_phase=True,
+            required_dependencies=[
+                "Existing D:\\models\\Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-00001/00002-of-00002.gguf",
+                "Existing D:\\llama.cpp\\llama-server.exe (build 13718, CUDA 12.4)",
+            ],
+            backend_id="llamacpp_local",
+            checkpoint_rel_path="mmproj-Qwen4-35B-A3B-F16.gguf",
+            external_checkpoint_path=r"D:\models\Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-00001-of-00002.gguf",
+            extra_launch_args=[
+                "--load-mode", "mmap",
+                "--lazy-mode", "on",
+                "--reasoning", "off",
+                "-fa", "on",
+                "--cache-type-k", "q8_0",
+                "--cache-type-v", "q8_0",
+                "-b", "1024",
+                "-ub", "256",
+                "--jinja",
+            ],
+            relative_subdir="AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+            notes=(
+                "Milestone 3E evaluation candidate reusing existing local Qwen4 AD-IQ2_XS weights. "
+                "Shard 2 (PLE table) is lazily mmap'd; VRAM usage is tight on 16 GB GPUs."
+            ),
+            tags=["vision", "local-reuse", "experimental", "gguf", "apache-2.0"],
+        ),
+        LocalModelEntry(
             model_id="qwen3-vl-8b-gguf-q8",
             display_name="Qwen3-VL 8B Instruct (GGUF Q8_0) [Recommended]",
             provider="Qwen (Alibaba)",
@@ -368,7 +426,7 @@ def get_model_catalog(models_dir: Path | None = None, gpu_vram_gb: float = 16.0)
                 ),
             ],
             estimated_download_gb=9.19,
-            estimated_vram_gb=11.8,
+            estimated_vram_gb=10.8,
             license_name="Apache 2.0",
             license_url="https://www.apache.org/licenses/LICENSE-2.0",
             license_notes="Permissive open-source license suitable for research and commercial use.",
@@ -382,6 +440,13 @@ def get_model_catalog(models_dir: Path | None = None, gpu_vram_gb: float = 16.0)
             ],
             backend_id="llamacpp_local",
             checkpoint_rel_path="Qwen3VL-8B-Instruct-Q8_0.gguf",
+            extra_launch_args=[
+                "--load-mode", "none",
+                "-fa", "on",
+                "--cache-type-k", "q8_0",
+                "--cache-type-v", "q8_0",
+                "--jinja",
+            ],
             relative_subdir="Qwen/Qwen3-VL-8B-Instruct-GGUF",
             notes="Best visual reasoning fidelity within 16 GB VRAM (~10.8–12.0 GiB resident with 16K context).",
             tags=["vision", "recommended", "gguf", "apache-2.0"],
@@ -549,8 +614,12 @@ def get_model_catalog(models_dir: Path | None = None, gpu_vram_gb: float = 16.0)
                 if entry.checkpoint_rel_path:
                     ckpt = target / entry.checkpoint_rel_path
                     cfg = target / entry.config_rel_path if entry.config_rel_path else None
+                    ext_ok = (
+                        not entry.external_checkpoint_path
+                        or Path(entry.external_checkpoint_path).exists()
+                    )
                     manifest = target / "install_manifest.json"
-                    if ckpt.exists() and (cfg is None or cfg.exists()):
+                    if ckpt.exists() and (cfg is None or cfg.exists()) and ext_ok:
                         entry.installed = True
                         entry.install_status = "installed_verified" if manifest.exists() else "installed_unverified"
                     elif has_part:

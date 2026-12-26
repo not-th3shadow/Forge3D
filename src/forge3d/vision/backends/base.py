@@ -62,6 +62,27 @@ class VisionBackendAdapter(ABC):
     ) -> str:
         """Send multiple labeled local images to the VLM and return raw text/JSON response."""
 
+    def analyze_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        json_schema: dict[str, Any] | None = None,
+        max_tokens: int = 2048,
+        temperature: float = 0.1,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        """Run text-only reasoning using the loaded model with zero image tokens."""
+        return self.analyze_images(
+            [],
+            system_prompt,
+            user_prompt,
+            json_schema=json_schema,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            cancel_event=cancel_event,
+        )
+
     @abstractmethod
     def request_cancel(self) -> None:
         """Signal best-effort cancellation of any in-flight inference."""

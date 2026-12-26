@@ -242,7 +242,7 @@ def reset_scene() -> dict[str, Any]:
     return {"cleared": True, **inspect_scene_mesh_stats()}
 
 
-def export_glb(path: str, apply_modifiers: bool = True) -> dict[str, Any]:
+def export_glb(path: str, apply_modifiers: bool = True, export_normals: bool = True) -> dict[str, Any]:
     out = Path(path).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     ensure_object_mode()
@@ -258,12 +258,14 @@ def export_glb(path: str, apply_modifiers: bool = True) -> dict[str, Any]:
         use_selection=bool(meshes),
         export_apply=apply_modifiers,
         export_yup=True,
+        export_normals=bool(export_normals),
         export_materials="EXPORT",
     )
     return {
         "path": str(out),
         "size_bytes": out.stat().st_size if out.exists() else 0,
         "object_count": len(meshes),
+        "export_normals": bool(export_normals),
     }
 
 
@@ -328,21 +330,33 @@ def restore_checkpoint(path: str, preview_glb_path: str = "") -> dict[str, Any]:
     }
 
 
-def import_model(path: str) -> dict[str, Any]:
+def import_model(path: str, merge_vertices: bool = False, import_shading: str = "NORMALS") -> dict[str, Any]:
     src = Path(path).resolve()
     if not src.exists():
         raise FileNotFoundError(f"Model file not found: {src}")
     ext = src.suffix.lower()
     ensure_object_mode()
     if ext in (".glb", ".gltf"):
-        bpy.ops.import_scene.gltf(filepath=str(src))
+        shading = str(import_shading).upper()
+        if shading not in ("NORMALS", "FLAT", "SMOOTH"):
+            shading = "NORMALS"
+        bpy.ops.import_scene.gltf(
+            filepath=str(src),
+            merge_vertices=bool(merge_vertices),
+            import_shading=shading,
+        )
     elif ext == ".obj":
         bpy.ops.wm.obj_import(filepath=str(src))
     elif ext == ".stl":
         bpy.ops.wm.stl_import(filepath=str(src))
     else:
         raise ValueError(f"Unsupported model import format: {ext}")
-    return {"imported_path": str(src), "stats": inspect_scene_mesh_stats()}
+    return {
+        "imported_path": str(src),
+        "merge_vertices": bool(merge_vertices),
+        "import_shading": str(import_shading),
+        "stats": inspect_scene_mesh_stats(),
+    }
 
 
 def import_generated_asset(

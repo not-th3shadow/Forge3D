@@ -24,6 +24,12 @@ class PathParam(BaseModel):
     path: str = Field(min_length=1)
 
 
+class ImportModelParams(BaseModel):
+    path: str = Field(min_length=1)
+    merge_vertices: bool = False
+    import_shading: str = Field(default="NORMALS", pattern="^(NORMALS|FLAT|SMOOTH)$")
+
+
 class ImportGeneratedAssetParams(BaseModel):
     path: str = Field(min_length=1)
     collection_name: str = "Forge3D_Generated"
@@ -44,6 +50,7 @@ class RenderInspectionSuiteParams(BaseModel):
     camera_type: str = Field(default="ORTHO", pattern="^(ORTHO|PERSP)$")
     transparent_bg: bool = True
     object_names: list[str] | None = None
+    fixed_normalization: dict[str, Any] | None = None
 
 
 class RenderRegionCloseupParams(BaseModel):
@@ -62,6 +69,7 @@ class RenderRegionCloseupParams(BaseModel):
 class ExportMeshParams(BaseModel):
     path: str = Field(min_length=1)
     apply_modifiers: bool = True
+    export_normals: bool = True
 
 
 class RestoreCheckpointParams(BaseModel):
@@ -105,6 +113,112 @@ class DecimateParams(BaseModel):
 
 class SmoothParams(BaseModel):
     object_name: str = ""
+
+
+class RecalculateNormalsParams(BaseModel):
+    object_name: str = ""
+    skip_open_thin_shells: bool = True
+
+
+class CleanDegenerateParams(BaseModel):
+    object_name: str = ""
+    area_eps: float = Field(default=1e-10, gt=0.0, le=1e-3)
+    edge_eps: float = Field(default=1e-7, gt=0.0, le=1e-2)
+    max_face_drop_ratio: float = Field(default=0.01, gt=0.0, le=0.2)
+    target_face_indices: list[int] | None = None
+
+
+class RemoveDoublesSafeParams(BaseModel):
+    object_name: str = ""
+    distance: float = Field(default=0.0, ge=0.0, le=0.1)
+    preserve_uv_seams: bool = True
+    preserve_sharp_edges: bool = True
+    preserve_material_boundaries: bool = True
+    preserve_separate_closed_components: bool = True
+
+
+class FillSmallHolesParams(BaseModel):
+    object_name: str = ""
+    max_sides: int = Field(default=16, ge=3, le=64)
+    max_hole_area_ratio: float = Field(default=0.02, gt=0.0, le=0.2)
+    require_predominantly_closed: bool = True
+    max_boundary_edge_ratio: float = Field(default=0.15, gt=0.0, le=0.5)
+    max_loops_to_fill: int = Field(default=8, ge=1, le=50)
+    protected_bounds_blender: list[list[list[float]]] | None = None
+
+
+class RemoveSmallFloatersGuardedParams(BaseModel):
+    object_name: str = ""
+    max_face_ratio: float = Field(default=0.005, gt=0.0, le=0.05)
+    max_span_ratio: float = Field(default=0.08, gt=0.0, le=0.25)
+    max_area_ratio: float = Field(default=0.005, gt=0.0, le=0.05)
+    preserve_symmetric_pairs: bool = True
+    protected_bounds_blender: list[list[list[float]]] | None = None
+    allowed_component_bboxes_blender: list[list[list[float]]] | None = None
+
+
+class BooleanCarveRegionParams(BaseModel):
+    object_name: str = ""
+    cutter_kind: str = Field(default="contour_prism", pattern="^(contour_prism|box|cylinder)$")
+    polygon_3d_blender: list[list[float]] | None = None
+    extrude_vector_blender: list[float] | None = None
+    center_blender: list[float] | None = None
+    extents_blender: list[float] | None = None
+    axis_blender: list[float] | None = None
+    solver: str = Field(default="EXACT", pattern="^(EXACT|FLOAT|MANIFOLD)$")
+    protected_bounds_blender: list[list[list[float]]] | None = None
+    clean_local_degenerates: bool = True
+
+
+class CleanBooleanResidualFragmentsParams(BaseModel):
+    object_name: str = ""
+    allowed_fragment_bboxes_blender: list[list[list[float]]] | None = None
+    protected_bounds_blender: list[list[list[float]]] | None = None
+    max_fragment_area_ratio: float = Field(default=0.08, gt=0.0, le=0.25)
+
+
+class BuildDeformationMaskParams(BaseModel):
+    object_name: str = ""
+    mask_spec: dict[str, Any] = Field(default_factory=dict)
+
+
+class DeformLocalizedRegionParams(BaseModel):
+    object_name: str = ""
+    mode: str = Field(
+        default="contour_pull",
+        pattern="^(normal_push_pull|directional_displace|proportional_adjust|contour_pull|surface_project|tube_slice_correct)$",
+    )
+    mask_spec: dict[str, Any] = Field(default_factory=dict)
+    displacement_scale_norm: float = Field(default=0.03, ge=-0.5, le=1.5)
+    max_displacement_norm: float = Field(default=0.12, gt=0.0, le=0.5)
+    direction_blender: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    control_points_blender: list[dict[str, Any]] | None = None
+    slice_targets: list[dict[str, Any]] | None = None
+    adaptive_subdivide: bool = False
+    transition_smoothing_passes: int = Field(default=1, ge=0, le=6)
+    smoothing_factor: float = Field(default=0.25, ge=0.0, le=0.5)
+    enforce_internal_safety: bool = True
+
+
+class RelaxAndSmoothRegionParams(BaseModel):
+    object_name: str = ""
+    mask_spec: dict[str, Any] = Field(default_factory=dict)
+    passes: int = Field(default=2, ge=1, le=8)
+    smoothing_factor: float = Field(default=0.25, ge=0.05, le=0.45)
+
+
+class BlendSeamAndCleanupResidualParams(BaseModel):
+    object_name: str = ""
+    mode: str = Field(
+        default="remove_embedded_carved_stub",
+        pattern="^(remove_embedded_carved_stub|project_and_blend_seam)$",
+    )
+    allowed_stub_bboxes_blender: list[list[list[float]]] | None = None
+    protected_bounds_blender: list[list[list[float]]] | None = None
+    mask_spec: dict[str, Any] | None = None
+    max_stub_area_ratio: float = Field(default=0.12, gt=0.0, le=0.35)
+    blend_strength: float = Field(default=0.65, ge=0.0, le=1.0)
+    smoothing_passes: int = Field(default=2, ge=0, le=6)
 
 
 class AssignMaterialParams(BaseModel):
@@ -226,7 +340,7 @@ def build_default_tool_registry() -> ToolRegistry:
             name="import_model",
             category=ToolCategory.PROJECT,
             description="Import a GLB, glTF, OBJ, or STL mesh into Blender.",
-            params_model=PathParam,
+            params_model=ImportModelParams,
         ),
         ToolDefinition(
             name="import_generated_asset",
@@ -335,8 +449,79 @@ def build_default_tool_registry() -> ToolRegistry:
         ToolDefinition(
             name="recalculate_normals",
             category=ToolCategory.GEOMETRY,
-            description="Recalculate outward-facing normals via bmesh.",
-            params_model=SmoothParams,
+            description="Recalculate outward-facing normals via bmesh (skips intentional open thin shells by default).",
+            phase_target="Phase 4A",
+            params_model=RecalculateNormalsParams,
+        ),
+        ToolDefinition(
+            name="clean_degenerate_geometry",
+            category=ToolCategory.GEOMETRY,
+            description="T0: Dissolve zero-length edges and remove degenerate faces per object with face-drop guard.",
+            phase_target="Phase 4A",
+            params_model=CleanDegenerateParams,
+        ),
+        ToolDefinition(
+            name="remove_doubles_safe",
+            category=ToolCategory.GEOMETRY,
+            description="T0: Scale-relative vertex weld preserving UV seams, sharp edges, materials, and separate closed components.",
+            phase_target="Phase 4A",
+            params_model=RemoveDoublesSafeParams,
+        ),
+        ToolDefinition(
+            name="fill_small_holes",
+            category=ToolCategory.GEOMETRY,
+            description="T1: Cap small unintended boundary holes on predominantly closed meshes while skipping open shells and protected openings.",
+            phase_target="Phase 4A",
+            params_model=FillSmallHolesParams,
+        ),
+        ToolDefinition(
+            name="remove_small_floaters_guarded",
+            category=ToolCategory.GEOMETRY,
+            description="T1: Remove tiny stray floating specks while protecting primary body, symmetric pairs, and locked bounds.",
+            phase_target="Phase 4A",
+            params_model=RemoveSmallFloatersGuardedParams,
+        ),
+        ToolDefinition(
+            name="boolean_carve_region",
+            category=ToolCategory.GEOMETRY,
+            description="T2: Carve a validated, bounded 3D cutter volume via Blender 5.2 BOOLEAN DIFFERENCE with protected-bounds rejection.",
+            phase_target="Phase 4A",
+            params_model=BooleanCarveRegionParams,
+        ),
+        ToolDefinition(
+            name="clean_boolean_residual_fragments",
+            category=ToolCategory.GEOMETRY,
+            description="T2: Remove ONLY explicitly authorized detached post-boolean residual fragments disjoint from protected bounds.",
+            phase_target="Phase 4A.1",
+            params_model=CleanBooleanResidualFragmentsParams,
+        ),
+        ToolDefinition(
+            name="build_deformation_mask",
+            category=ToolCategory.GEOMETRY,
+            description="T0: Build or rebuild persistent geodesic Forge3D_Target_* and Forge3D_Lock_* Blender vertex groups.",
+            phase_target="Phase 4B",
+            params_model=BuildDeformationMaskParams,
+        ),
+        ToolDefinition(
+            name="deform_localized_region",
+            category=ToolCategory.GEOMETRY,
+            description="T2: Localized deformation weighted by geodesic vertex-group masks with sharp/UV/material/component guards (supports tube_slice_correct & guarded adaptive_subdivide).",
+            phase_target="Phase 4B/4C",
+            params_model=DeformLocalizedRegionParams,
+        ),
+        ToolDefinition(
+            name="relax_and_smooth_region",
+            category=ToolCategory.GEOMETRY,
+            description="T1: Masked tangential Taubin surface relaxation strictly on w > 0 preserving flat mechanical creases, UV seams, and locked vertices.",
+            phase_target="Phase 4C",
+            params_model=RelaxAndSmoothRegionParams,
+        ),
+        ToolDefinition(
+            name="blend_seam_and_cleanup_residual",
+            category=ToolCategory.GEOMETRY,
+            description="T2: Safely remove embedded carved boolean stubs (protected-coverage checked) or project/blend a connected seam bump.",
+            phase_target="Phase 4B",
+            params_model=BlendSeamAndCleanupResidualParams,
         ),
         ToolDefinition(
             name="assign_pbr_material",

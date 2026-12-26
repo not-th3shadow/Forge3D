@@ -56,6 +56,27 @@ def test_lighting_presets_and_no_legacy_gl() -> None:
     assert "u_opacity" in code
 
 
+def test_render_cache_invalidates_outdated_pipeline_version(tmp_path: Path) -> None:
+    from forge3d.inspection.renderer import _cache_complete
+
+    out = tmp_path / "old_cache"
+    out.mkdir()
+    clay = out / "front_clay.png"
+    clay.write_bytes(b"png")
+    old_meta = {
+        "pipeline_version": 2,
+        "views": ["front"],
+        "passes": ["clay"],
+        "files": {"front": {"clay": str(clay)}},
+    }
+    (out / "cameras.json").write_text(json.dumps(old_meta), encoding="utf-8")
+    assert _cache_complete(out, ["front"], ["clay"]) is False
+
+    old_meta["pipeline_version"] = 3
+    (out / "cameras.json").write_text(json.dumps(old_meta), encoding="utf-8")
+    assert _cache_complete(out, ["front"], ["clay"]) is True
+
+
 @pytest.mark.blender
 def test_standardized_blender_inspection_suite_and_cache(tmp_path: Path) -> None:
     installs = detect_blender_installations()

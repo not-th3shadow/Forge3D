@@ -103,6 +103,13 @@ The agent loop needs no GUI and no VLM: evaluation is deterministic geometry ins
 - Run summary lands at `/tmp/opencode/phase4_sculpt_report.json`; corrected mesh exports to
   `<project>/meshes/sculpt_agent_final.glb`.
 
+Verified end-to-end headless (Blender 5.3.1 background mode): a synthetic bulged icosphere with
+an injected degenerate triangle ran 5 full Observe→Plan→Checkpoint→Modify→Evaluate→Accept cycles
+in ~1.2 s, persisting checkpoints, operation records, and per-iteration inspection reports into
+`project.db`. Note: the geometry-only evaluator sees *deterministic* mesh defects (degenerate /
+non-manifold / boundary findings) — aesthetic bulges still require a VLM-sourced finding in the
+report to be targeted.
+
 ## Non-goals / untouched Windows assumptions
 
 - `os.name == "nt"` guards elsewhere (CREATE_NO_WINDOW, `os.startfile`, registry) already

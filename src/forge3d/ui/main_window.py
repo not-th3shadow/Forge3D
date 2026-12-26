@@ -154,9 +154,9 @@ class MainWindow(QMainWindow):
             TransformersVisionBackend(self.settings.resolve_vision_worker_python())
             if self.settings.vision_backend_type == "transformers_vision_local"
             else LlamaCppVisionBackend(
-            server_executable=self.settings.llama_server_path,
-            endpoint_url=self.settings.llama_server_url,
-        )
+                server_executable=self.settings.resolve_llama_server_path(),
+                endpoint_url=self.settings.llama_server_url,
+            )
         )
         self.vision_inspector = VisionInspector(self.vision_backend)
         self.gpu_manager = GpuResourceManager(
@@ -443,7 +443,7 @@ class MainWindow(QMainWindow):
 
     # --- Project Lifecycle ---
     def new_project(self) -> None:
-        dlg = NewProjectDialog(self.settings.default_projects_dir, self)
+        dlg = NewProjectDialog(self.settings.resolve_projects_dir(), self)
         if not dlg.exec():
             return
         try:
@@ -459,7 +459,7 @@ class MainWindow(QMainWindow):
             self._show_error("Could Not Create Project", exc)
 
     def open_project(self) -> None:
-        start = self.settings.default_projects_dir if Path(self.settings.default_projects_dir).exists() else ""
+        start = self.settings.resolve_projects_dir() if Path(self.settings.resolve_projects_dir()).exists() else ""
         folder = QFileDialog.getExistingDirectory(self, "Open Forge3D Project Folder", start)
         if not folder:
             return
@@ -599,7 +599,7 @@ class MainWindow(QMainWindow):
 
     # --- Model Import / Export ---
     def import_model_dialog(self) -> None:
-        start = self.settings.default_export_dir if Path(self.settings.default_export_dir).exists() else ""
+        start = self.settings.resolve_export_dir() if Path(self.settings.resolve_export_dir()).exists() else ""
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Import 3D Model",
@@ -697,7 +697,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Inspection Active", "An inspection job is already running.")
             return
 
-        svc = ModelManagerService(Path(self.settings.models_dir))
+        svc = ModelManagerService(self.settings.resolve_models_dir())
         vis_entry = svc.get_model(self.settings.default_vision_model)
         if vis_entry is not None and not vis_entry.installed:
             vis_entry = None
@@ -721,7 +721,7 @@ class MainWindow(QMainWindow):
             cache_root=cache_root,
             vision_inspector=self.vision_inspector if vis_entry is not None else None,
             vision_model_entry=vis_entry,
-            models_dir=Path(self.settings.models_dir),
+            models_dir=self.settings.resolve_models_dir(),
             gpu_manager=self.gpu_manager,
             parent=self,
         )
@@ -808,7 +808,7 @@ class MainWindow(QMainWindow):
         if not self.bridge.is_connected:
             QMessageBox.information(self, "Blender Not Connected", "Launch Blender before exporting.")
             return
-        default_dir = Path(self.settings.default_export_dir)
+        default_dir = self.settings.resolve_export_dir()
         if self.project is not None:
             base_name = self.project.metadata.name
             default_dir = default_dir if default_dir.exists() else self.project.exports_dir
@@ -1080,7 +1080,7 @@ class MainWindow(QMainWindow):
 
     # --- Local AI Generation (Phase 2) ---
     def _load_ai_model(self, model_id: str) -> None:
-        svc = ModelManagerService(Path(self.settings.models_dir))
+        svc = ModelManagerService(self.settings.resolve_models_dir())
         entry = svc.get_model(model_id)
         if entry is None:
             QMessageBox.warning(self, "Unknown Model", f"Model '{model_id}' not found in catalog.")
@@ -1090,7 +1090,7 @@ class MainWindow(QMainWindow):
                 ok, msg, _unl = self.gpu_manager.ensure_capacity_for("vision", entry.estimated_vram_gb * 1024.0)
                 if not ok:
                     raise RuntimeError(msg)
-                res = self.vision_backend.load_model(entry, Path(self.settings.models_dir))
+                res = self.vision_backend.load_model(entry, self.settings.resolve_models_dir())
                 self.gpu_manager.mark_loaded("vision", entry.model_id, backend_id=self.vision_backend.backend_id, estimated_vram_mb=entry.estimated_vram_gb * 1024.0)
                 return res
 
@@ -1123,7 +1123,7 @@ class MainWindow(QMainWindow):
                 raise RuntimeError(msg)
             return self.ai_backend.load_model(
                 entry,
-                Path(self.settings.models_dir),
+                self.settings.resolve_models_dir(),
                 low_vram_offload=self.settings.low_vram_cpu_offload,
             )
 
@@ -1163,7 +1163,7 @@ class MainWindow(QMainWindow):
         if self._gen_worker and self._gen_worker.isRunning():
             QMessageBox.information(self, "Generation Active", "An AI generation job is already running.")
             return
-        svc = ModelManagerService(Path(self.settings.models_dir))
+        svc = ModelManagerService(self.settings.resolve_models_dir())
         entry = svc.get_model(params.model_id)
         if entry is None or not entry.installed:
             QMessageBox.warning(self, "Model Not Installed", "Install the selected model in Model Manager first.")
@@ -1174,7 +1174,7 @@ class MainWindow(QMainWindow):
         self._gen_worker = GenerationJobWorker(
             backend=self.ai_backend,
             model_entry=entry,
-            models_dir=Path(self.settings.models_dir),
+            models_dir=self.settings.resolve_models_dir(),
             project=self.project,
             params=params,
             blender_bridge=self.bridge,

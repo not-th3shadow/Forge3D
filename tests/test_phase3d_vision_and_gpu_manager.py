@@ -269,3 +269,57 @@ def test_llamacpp_attach_mode_endpoint_normalization() -> None:
     assert _normalize_endpoint_url("http://127.0.0.1:8081") == "http://127.0.0.1:8081"
     assert _normalize_endpoint_url("127.0.0.1:8081") == "http://127.0.0.1:8081"
     assert _normalize_endpoint_url("http://127.0.0.1:8081/") == "http://127.0.0.1:8081"
+
+
+def test_llamacpp_attach_api_key_headers_and_served_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Attach mode authenticates probes + chat completions with the configured API key and
+    cross-checks which model the external server actually serves."""
+    from forge3d.vision.backends import llamacpp_backend as lb
+
+    img = tmp_path / "front.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+
+    captured: list[tuple[str, str]] = []
+
+    class FakeResp:
+        status = 200
+
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def read(self) -> bytes:
+            return self._payload
+
+        def __enter__(self) -> "FakeResp":
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+    def fake_urlopen(req: Any, timeout: float | None = None) -> FakeResp:
+        url = req.full_url
+        auth = req.get_header("Authorization") or ""
+        captured.append((url, auth))
+        if url.endswith("/v1/models"):
+            return FakeResp(json.dumps({"data": [{"id": "/models/Qwen/Qwen3VL-8B-Instruct-Q8_0.gguf"}]}).encode())
+        if url.endswith("/health"):
+            return FakeResp(b'{"ok":true}')
+        content = '{"summary":"ok","facial_or_primary_completeness":"complete","findings":[],"regions_of_interest":[]}'
+        return FakeResp(json.dumps({"choices": [{"message": {"content": content}}]}).encode())
+
+    monkeypatch.setattr(lb.urllib.request, "urlopen", fake_urlopen)
+
+    backend = lb.LlamaCppVisionBackend(endpoint_url="http://127.0.0.1:9", api_key="secret-key")
+    assert backend._probe_attached() is True
+    assert captured[-1] == ("http://127.0.0.1:9/health", "Bearer secret-key")
+
+    served = backend._probe_served_model()
+    assert served.endswith("Qwen3VL-8B-Instruct-Q8_0.gguf")
+
+    out = backend.analyze_images([("Reference image - FRONT", img)], "sys", "user")
+    assert "complete" in out
+    chat_url, chat_auth = captured[-1]
+    assert chat_url == "http://127.0.0.1:9/v1/chat/completions"
+    assert chat_auth == "Bearer secret-key"

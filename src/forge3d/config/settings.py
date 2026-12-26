@@ -120,6 +120,7 @@ class AppSettings(BaseModel):
     auto_unload_vision_model: bool = Field(default=False)
     llama_server_path: str = Field(default="")
     llama_server_url: str = Field(default="")
+    llama_server_api_key: str = Field(default="")
     vision_worker_python: str = Field(default="")
     auto_checkpoint_steps: bool = Field(default=True)
     window_geometry_b64: str = Field(default="")

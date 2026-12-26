@@ -90,7 +90,8 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
     When ``endpoint_url`` is provided (e.g. ``http://127.0.0.1:8081``), the backend runs in
     *attach mode*: it talks to an already-running OpenAI-compatible server instead of spawning
     and supervising its own process. Attach mode skips binary resolution, mmproj validation and
-    process lifecycle management entirely.
+    process lifecycle management entirely. Pass ``api_key`` when the external server was started
+    with ``--api-key`` so health probes and chat completions authenticate.
     """
 
     backend_id = "llamacpp_local"
@@ -101,10 +102,12 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
         server_executable: str | Path = "",
         context_size: int = 16384,
         endpoint_url: str = "",
+        api_key: str = "",
     ) -> None:
         self.server_executable = str(server_executable or "")
         self.context_size = int(context_size)
         self._endpoint_url = _normalize_endpoint_url(endpoint_url)
+        self._attach_api_key = str(api_key or "").strip()
         self._attach_probe_ok = False
         self._attach_probe_until = 0.0
         self._lock = threading.Lock()
@@ -158,7 +161,10 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
             return self._attach_probe_ok
         ok = False
         try:
-            req = urllib.request.Request(f"{self._endpoint_url}/health")
+            headers: dict[str, str] = {}
+            if self._attach_api_key:
+                headers["Authorization"] = f"Bearer {self._attach_api_key}"
+            req = urllib.request.Request(f"{self._endpoint_url}/health", headers=headers)
             with urllib.request.urlopen(req, timeout=2.0) as resp:
                 ok = resp.status == 200
         except Exception:
@@ -166,6 +172,22 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
         self._attach_probe_ok = ok
         self._attach_probe_until = now + 2.0
         return ok
+
+    def _probe_served_model(self) -> str:
+        """Best-effort GET of the model id/path an attached endpoint serves (mismatch warnings only)."""
+        headers: dict[str, str] = {}
+        if self._attach_api_key:
+            headers["Authorization"] = f"Bearer {self._attach_api_key}"
+        try:
+            req = urllib.request.Request(f"{self._endpoint_url}/v1/models", headers=headers)
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            models = data.get("data") or []
+            if models and isinstance(models[0], dict):
+                return str(models[0].get("id") or models[0].get("name") or "")
+        except Exception:
+            pass
+        return ""
 
     def env_info(self) -> dict[str, Any]:
         exe = self._resolve_server_exe()
@@ -200,13 +222,22 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
             with self._lock:
                 already = self.is_model_loaded(entry.model_id)
                 self._loaded_model = entry.model_id
-            return {"already_loaded": already, "model_id": entry.model_id, "load_seconds": 0.0}
+            result: dict[str, Any] = {"already_loaded": already, "model_id": entry.model_id, "load_seconds": 0.0}
+            served = self._probe_served_model()
+            if served and Path(served).name != Path(entry.checkpoint_rel_path or "").name:
+                logger.warning(
+                    "Attach endpoint serves '%s' but the vision model entry is '%s' — reports may be mislabeled.",
+                    served,
+                    entry.model_id,
+                )
+                result["served_model"] = served
+            return result
 
         exe = self._resolve_server_exe(models_dir)
         if exe is None:
             raise FileNotFoundError(
-                f"{exe_name_hint()} not found. Install the llama.cpp runtime in Model Manager "
-                "or configure 'llama_server_path' in Settings."
+                "No llama-server executable found (classic 'llama-server' or unified 'llama' CLI). "
+                "Install the llama.cpp runtime in Model Manager or configure 'llama_server_path' in Settings."
             )
 
         target_dir = entry.model_dir(models_dir)
@@ -221,7 +252,10 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
         if not model_path.exists():
             raise FileNotFoundError(f"Vision model GGUF missing: {model_path}. Install '{entry.model_id}' first.")
         if not mmproj_rel or not mmproj_path.exists():
-            raise FileNotFoundError(f"Vision projector mmproj GGUF missing: {mmproj_path}.")
+            raise FileNotFoundError(
+                f"Vision projector mmproj GGUF missing in {target_dir} "
+                f"(catalog entry '{entry.model_id}' needs a file matching 'mmproj')."
+            )
 
         with self._lock:
             if self.is_model_loaded(entry.model_id):
@@ -350,8 +384,9 @@ class LlamaCppVisionBackend(VisionBackendAdapter):
         url = f"{base}/v1/chat/completions"
         data = json.dumps(body).encode("utf-8")
         headers: dict[str, str] = {"Content-Type": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
+        auth_key = self._api_key or self._attach_api_key
+        if auth_key:
+            headers["Authorization"] = f"Bearer {auth_key}"
         req = urllib.request.Request(
             url,
             data=data,

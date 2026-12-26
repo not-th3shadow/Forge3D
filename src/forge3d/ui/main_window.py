@@ -156,6 +156,7 @@ class MainWindow(QMainWindow):
             else LlamaCppVisionBackend(
                 server_executable=self.settings.resolve_llama_server_path(),
                 endpoint_url=self.settings.llama_server_url,
+                api_key=self.settings.llama_server_api_key,
             )
         )
         self.vision_inspector = VisionInspector(self.vision_backend)

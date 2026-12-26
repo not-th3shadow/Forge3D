@@ -75,6 +75,9 @@ class SettingsPage(QWidget):
         self.llama_server_url = QLineEdit(settings.llama_server_url)
         self.llama_server_url.setPlaceholderText("Attach mode: e.g. http://127.0.0.1:8081 (external llama-server)")
 
+        self.llama_server_api_key = QLineEdit(settings.llama_server_api_key)
+        self.llama_server_api_key.setPlaceholderText("API key for the external server (--api-key), if required")
+
         self.pref_mode = QComboBox()
         self.pref_mode.addItem("Background Headless", "background")
         self.pref_mode.addItem("Live GUI", "live")
@@ -100,6 +103,7 @@ class SettingsPage(QWidget):
         form.addRow("Vision Backend:", self.vision_backend)
         form.addRow("llama-server.exe:", self.llama_server_path[0])
         form.addRow("llama-server URL (attach):", self.llama_server_url)
+        form.addRow("llama-server API key (attach):", self.llama_server_api_key)
         form.addRow("Preferred Blender Mode:", self.pref_mode)
         form.addRow("", self.auto_chk)
         form.addRow("", self.auto_unload)
@@ -145,6 +149,7 @@ class SettingsPage(QWidget):
         self.settings.vision_backend_type = self.vision_backend.currentData()
         self.settings.llama_server_path = self.llama_server_path[1].text().strip()
         self.settings.llama_server_url = self.llama_server_url.text().strip()
+        self.settings.llama_server_api_key = self.llama_server_api_key.text().strip()
         self.settings.preferred_blender_mode = self.pref_mode.currentData()
         self.settings.auto_checkpoint_steps = self.auto_chk.isChecked()
         self.settings.auto_unload_ai_model = self.auto_unload.isChecked()

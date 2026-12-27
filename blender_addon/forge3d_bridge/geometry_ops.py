@@ -250,6 +250,7 @@ def fingerprint_mesh() -> dict[str, Any]:
     are sorted by name so vertex ordering within a mesh cannot change the result.
     """
     import hashlib
+    import struct
 
     meshes = get_mesh_objects()
     per_object: dict[str, str] = {}
@@ -264,7 +265,7 @@ def fingerprint_mesh() -> dict[str, Any]:
         try:
             bm.from_mesh(me if me is not None else obj.data)
             for v in bm.verts:
-                h.update(v.co.hex())
+                h.update(struct.pack("fff", float(v.co.x), float(v.co.y), float(v.co.z)))
             n_verts = len(bm.verts)
             n_tris = len(bm.faces)
         finally:
@@ -288,18 +289,26 @@ def fingerprint_mesh() -> dict[str, Any]:
 
 
 def find_refined_objects() -> dict[str, Any]:
-    """Locate or create the persistent ``Forge3D_Refined`` object (Milestone 4D Live sync).
+    """Locate or adopt mesh objects under the persistent ``Forge3D_Refined`` name (Milestone 4D).
 
-    Engine output is re-imported under this name so a live session can always tell which geometry
-    came from refinement. Existing objects are never renamed away — only an empty scene gets one.
+    Engine output is re-imported and then adopted into this name so a live session can always tell
+    which geometry came from refinement. Existing ``Forge3D_Refined*`` objects are returned as-is;
+    otherwise every mesh object in the scene is renamed (first keeps the bare name, extras get an
+    index suffix). An empty scene simply yields nothing to adopt.
     """
-    existing = bpy.data.objects.get("Forge3D_Refined")
-    if existing is not None:
-        return {"name": existing.name, "created": False, "object_type": existing.type}
-    mesh = bpy.data.meshes.new("Forge3D_Refined_Mesh")
-    obj = bpy.data.objects.new("Forge3D_Refined", mesh)
-    bpy.context.scene.collection.objects.link(obj)
-    return {"name": obj.name, "created": True, "object_type": obj.type}
+    meshes = get_mesh_objects()
+    existing = [o for o in meshes if o.name.startswith("Forge3D_Refined")]
+    if existing:
+        return {
+            "names": [o.name for o in existing],
+            "created": False,
+            "object_count": len(existing),
+        }
+    names: list[str] = []
+    for i, obj in enumerate(meshes):
+        obj.name = "Forge3D_Refined" if i == 0 else f"Forge3D_Refined_{i:03d}"
+        names.append(obj.name)
+    return {"names": names, "created": bool(names), "object_count": len(meshes)}
 
 
 def export_glb(path: str, apply_modifiers: bool = True, export_normals: bool = True) -> dict[str, Any]:

@@ -1,6 +1,6 @@
 # Forge3D — Phase 3 Closure Review & Phase 4 Architectural Plan
 
-**Status**: **Milestones 4A, 4A.1, 4B & 4C Implemented & Verified** *(Milestone 4D Pending Approval)*  
+**Status**: **Milestones 4A, 4A.1, 4B, 4C & 4D Implemented & Verified**  
 **Last Updated**: 2026-12-26  
 **Selected Direction**: **Deterministic-First Hybrid Inspection & Transactional Refinement Architecture**  
 **Target Hardware**: Windows 11 · AMD Ryzen 9 7900X · NVIDIA RTX 4070 Ti SUPER (16 GB VRAM) · 32 GB DDR5 · Blender 5.2.3 LTS
@@ -139,6 +139,7 @@ flowchart TD
 - **Milestone 4D — Live Blender Sync, Approval Workspace UI & Budget Governance**:
   - Add **Refine** tab / controls in Forge3D UI (4 approval modes, before/after split & overlay comparison, proposal queue, step timeline with one-click Restore Checkpoint, Pause/Stop/E-Stop safe rollback, disk/time budget controls, Live Blender `Forge3D_Refined` sync detecting manual artist edits).
   - **Acceptance**: Real-GPU desktop validation passes (`max_stall_ms < 250 ms`, `0` GL errors), Live ↔ Background mode switching preserves refinement checkpoints, manual artist edits never overwritten, Emergency Stop terminates only Forge3D-owned PIDs cleanly.
+  - **Status: Implemented & Verified** *(Linux port, 2026-12-26)* — `RefinementGovernor` (cancel/pause/emergency events + owned-PID registry), engine pause-between-steps + `_stop_status` emergency-outranks-cancel semantics, `RefinePanel` approval workspace + `RefinementWorker` QThread, one-click checkpoint restore, `fingerprint_mesh`/`find_refined_objects` bridge ops + `RefinementSessionSync` manual-edit detection. Validated on the real-GPU desktop (`test_real_desktop_refinement_workspace_validation`): stall < 250 ms, `0` GL errors, checkpoints preserved across Background↔Live switches, artist edit detected & re-sync replaces cleanly, E-Stop killed only the owned PID (unregistered sentinel survived).
 
 ---
 

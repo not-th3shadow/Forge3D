@@ -53,8 +53,8 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest   # UI smoke without a disp
 .venv/bin/python -m pytest -v tests/test_gl_desktop_validation.py  # real-GPU OpenGL (DISPLAY=:0)
 ```
 
-Result on the reference box: **47 passed** in the fast unit selection (`-m "not blender and not ui"`,
-9 deselected), plus offscreen UI smoke (3 passed, 1 skipped) and 3/3 real-GPU OpenGL validations
+Result on the reference box: **126 passed** in the fast unit selection (`-m "not blender and not ui"`,
+21 deselected), plus offscreen UI smoke (3 passed, 2 skipped) and 4/4 real-GPU OpenGL validations
 with `DISPLAY=:0`.
 
 ## AMD / ROCm notes
@@ -147,6 +147,33 @@ two injected VLM findings first thing — `fnd_44b52a67383b` (Upper Structure/Cr
 cycling into geometry findings; 4 accepted / 2 reverted across 6 iterations. The remaining three VLM
 findings were lower-priority (MEDIUM count mismatches) and never out-ranked the fresh geometry pool.
 Handoff confirmed: VLM-sourced aesthetic defects now ride into the agent's target pool with stable ids.
+
+### Milestone 4D — approval workspace, governance & Live sync
+
+Four commits complete Milestone 4D on Linux:
+
+1. **Governance core** (`4434f22`) — `RefinementGovernor` owns the cancel/pause/emergency events plus
+   the set of Forge3D-owned Blender PIDs an Emergency Stop may terminate (SIGTERM → grace → SIGKILL,
+   never a user's interactive session). The engine waits on `pause_event` *between* steps only, and
+   `_stop_status()` makes emergency outrank cooperative cancel at every check point, persisting
+   `emergency_stopped`. Rollback target = the sandbox's last-accepted GLB/blend.
+2. **Refine tab** (`0dc5b57`) — right-panel approval workspace: 4-mode selector, step/wall budgets,
+   deformation toggle, Pause/Resume/Stop/E-Stop, proposal queue, step timeline with one-click
+   Restore Checkpoint (re-imports the step's pre-edit checkpoint into the live session), and a
+   before/after metrics table. `RefinementWorker` QThread drives the engine with the governor events.
+3. **Live Blender sync** (`71803b0`) — addon ops `fingerprint_mesh` (deterministic SHA-256 over sorted
+   per-object geometry) and `find_refined_objects` (adopt/rename under `Forge3D_Refined`); desktop
+   `RefinementSessionSync` records the accepted SHA, re-imports engine output into a connected live
+   session, and detects manual artist edits by fingerprint mismatch — artist edits are never
+   overwritten unless they match engine output.
+4. **Desktop validation** — `test_real_desktop_refinement_workspace_validation` runs all four 4D
+   acceptance criteria on the real GPU desktop (`DISPLAY=:0`): worker run with stall < 250 ms and
+   0 GL errors, sync + manual-edit detection + replace-on-resync, checkpoint records/blend files
+   preserved across Background↔Live mode switches, and E-Stop killing only the owned PID while an
+   unregistered sentinel process survived.
+
+Reference-box results: **126 passed** fast unit selection, 3 offscreen UI smoke (+2 real-desktop
+skips), **4/4 real-GPU desktop validations**, full Milestone 4D suite green in ~7 s for the 4D test.
 
 ## Non-goals / untouched Windows assumptions
 

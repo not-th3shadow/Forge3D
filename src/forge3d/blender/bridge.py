@@ -163,11 +163,7 @@ class BlenderBridge:
         accumulate; ``find_refined_objects`` then guarantees the persistent name exists even if the
         import produced nothing. Returns the import result plus the fingerprint of what landed.
         """
-        self.execute_tool("select_all", {}, timeout=30.0)
-        try:
-            self.execute_tool("delete_selected", {}, timeout=30.0)
-        except Exception:
-            pass
+        self.execute_tool("reset_scene", {}, timeout=30.0)
         import_result = self.execute_tool(
             "import_model", {"path": str(accepted_glb)}, timeout=180.0
         )

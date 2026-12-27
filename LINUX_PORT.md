@@ -202,7 +202,11 @@ Live run on Drake_Test (2026-12-26, 384k-tri marching-cubes mesh): the sweep reu
 mesh object found to stitch onto"* because the engine's private scene had no mesh; fixed in Patch 4b
 (`b47b4c3`). Dance #2 verdict: **status=completed, 2/2 stitched** in 114.9 s wall (33.6 s + 36.7 s per
 component), plausible per-axis scales applied, checkpoint rollbacks armed, and the union provably fused
-into the scene mesh — vertex count grew 357k → **524k** after the second union (`geometry_0`).
+into the scene mesh — vertex count grew 357k → **524k** after the second union (`geometry_0`). Dances #1/#2
+also exposed the export gap (unions lived only in the private scene; `mesh_mutated=False`), fixed in Patch
+4c. Confirmation pass (dance #3): **status=completed, 2/2 stitched** in 98.3 s wall (35.6 s + 36.9 s),
+`mesh_mutated=True`, and the stitched scene exported to `meshes/reconstructed/rrun_a90a71d44033_stitched.glb`
+(**87.8 MB**).
 
 Reference results: **12 Phase 4.5 tests** (10 unit + 2 Blender integration) green, full fast unit
 selection 148 passed / 1 skipped, offscreen UI smoke green.

@@ -268,9 +268,14 @@ def _extract_visible_anchor_vertices(
     diag_world: float,
     comb_dir_world: np.ndarray,
     max_displacement_world: float,
-    max_anchors: int = 36,
+    max_anchors: int = 64,
 ) -> tuple[np.ndarray, np.ndarray, list[list[float]] | None]:
-    """Select visible surface vertices & per-anchor local displacement vectors (pure NumPy, zero SciPy)."""
+    """Select visible surface vertices & per-anchor local displacement vectors (pure NumPy, zero SciPy).
+
+    For ``mode_sign > 0`` (missing/dent), ALSO detects depressed interior concave bowl
+    vertices sitting behind the rim plane whose normal aligns with ``comb_dir_world`` so
+    the entire dent cavity recovers cleanly in 3/4 and side views (not just the silhouette rim!).
+    """
     rh, rw = view_est["ref_mask"].shape
     rx, ry, _zc = _project_blender_to_view_px(verts_bl, cam, n_scale, n_offset, vr, rh, rw)
     x0, y0, x1, y1 = view_est["diff_bbox_px"]
@@ -299,20 +304,31 @@ def _extract_visible_anchor_vertices(
     bmax = pts.max(axis=0)
     aabb = [[round(float(x), 5) for x in bmin], [round(float(x), 5) for x in bmax]]
 
-    # Sample up to max_anchors spread smoothly along longest axis, ALWAYS including the max-DT peak vertex!
-    dims = bmax - bmin
-    long_ax = int(np.argmax(dims))
-    order = np.argsort(pts[:, long_ax])
-    if len(order) > max_anchors:
-        pick = list(np.linspace(0, len(order) - 1, max_anchors - 1, dtype=int))
-        sel_idx_list = [int(cand_idx[order[i]]) for i in pick]
+    # 2D spatial grid sampling across (rx, ry) so tip, flanks & center are evenly represented
+    if len(cand_idx) > max_anchors:
+        cx_arr = rx[cand_idx]
+        cy_arr = ry[cand_idx]
+        gx_span = max(1.0, float(cx_arr.max() - cx_arr.min()))
+        gy_span = max(1.0, float(cy_arr.max() - cy_arr.min()))
+        grid_n = max(4, int(math.ceil(math.sqrt(max_anchors))))
+        gx_bin = np.clip(((cx_arr - cx_arr.min()) / gx_span * (grid_n - 1)).astype(np.int64), 0, grid_n - 1)
+        gy_bin = np.clip(((cy_arr - cy_arr.min()) / gy_span * (grid_n - 1)).astype(np.int64), 0, grid_n - 1)
         dt_scores = view_est["dt_map"][iy[cand_idx], ix[cand_idx]]
+        cell_best: dict[tuple[int, int], tuple[float, int]] = {}
+        for pos_i in range(len(cand_idx)):
+            ck = (int(gx_bin[pos_i]), int(gy_bin[pos_i]))
+            sc_v = float(dt_scores[pos_i])
+            if ck not in cell_best or sc_v > cell_best[ck][0]:
+                cell_best[ck] = (sc_v, int(cand_idx[pos_i]))
+        sel_idx_list = [vi for _sc, vi in cell_best.values()]
         peak_vi = int(cand_idx[int(np.argmax(dt_scores))])
         if peak_vi not in sel_idx_list:
             sel_idx_list.append(peak_vi)
+        if len(sel_idx_list) > max_anchors:
+            sel_idx_list = sel_idx_list[: max_anchors - 1] + ([peak_vi] if peak_vi not in sel_idx_list[: max_anchors - 1] else [])
         sel_idx = np.asarray(sel_idx_list, dtype=np.int64)
     else:
-        sel_idx = cand_idx[order]
+        sel_idx = cand_idx
 
     mw = np.asarray(cam["matrix_world"], dtype=np.float64)
     cam_right = mw[:3, 0]
@@ -367,6 +383,54 @@ def _extract_visible_anchor_vertices(
         if mag >= min_mag:
             anchors_list.append(verts_bl[vi])
             disps_list.append(dvec)
+
+    # Concave dent bowl recovery (mode_sign > 0): include depressed interior cavity floor vertices
+    if mode_sign > 0 and anchors_list and len(faces) > 0:
+        rim_arr = np.asarray(anchors_list, dtype=np.float64)
+        rim_ctr = rim_arr.mean(axis=0)
+        rim_span = max(0.06 * diag_world, float(np.linalg.norm(rim_arr.max(axis=0) - rim_arr.min(axis=0))))
+        rim_proj = float(np.percentile(rim_arr @ comb_dir_world, 85))
+        # Fast O(F) vertex normals via bincount (pure NumPy, zero SciPy)
+        v0, v1, v2 = verts_bl[faces[:, 0]], verts_bl[faces[:, 1]], verts_bl[faces[:, 2]]
+        fn = np.cross(v1 - v0, v2 - v0)
+        vn = np.zeros_like(verts_bl)
+        for ax in range(3):
+            vn[:, ax] = (
+                np.bincount(faces[:, 0], weights=fn[:, ax], minlength=len(verts_bl))
+                + np.bincount(faces[:, 1], weights=fn[:, ax], minlength=len(verts_bl))
+                + np.bincount(faces[:, 2], weights=fn[:, ax], minlength=len(verts_bl))
+            )
+        vn_len = np.linalg.norm(vn, axis=1)
+        vn_ok = vn_len > 1e-8
+        vn_u = np.zeros_like(vn)
+        vn_u[vn_ok] = vn[vn_ok] / vn_len[vn_ok, None]
+        v_proj = verts_bl @ comb_dir_world
+        v_dist = np.linalg.norm(verts_bl - rim_ctr[None, :], axis=1)
+        gap_world = min(max_displacement_world, float(view_est["shift_px"]) * world_per_px)
+        bowl_mask = (
+            (v_dist <= rim_span * 1.35)
+            & (v_proj < rim_proj - 0.004 * diag_world)
+            & (v_proj >= rim_proj - max_displacement_world * 1.6)
+            & (vn_u @ comb_dir_world > 0.25)
+        )
+        bowl_idx = np.flatnonzero(bowl_mask)
+        if len(bowl_idx) > 0:
+            pick_n = min(16, len(bowl_idx))
+            depth_order = np.argsort(v_proj[bowl_idx])  # deepest crater vertices first
+            step_b = max(1, len(bowl_idx) // pick_n)
+            sel_bowl = bowl_idx[depth_order[::step_b][:pick_n]]
+            for bvi in sel_bowl.tolist():
+                # Progressive bounded concave lift (avoids yanking deepest crater vertex >2x edge length in 1 step)
+                lift = min(
+                    max_displacement_world * 0.65,
+                    max(min_mag, gap_world * 1.10),
+                    max(min_mag, (rim_proj + gap_world * 0.45) - float(v_proj[bvi])),
+                )
+                if lift >= min_mag:
+                    anchors_list.append(verts_bl[bvi])
+                    disps_list.append(comb_dir_world * lift)
+            b_all = np.asarray(anchors_list, dtype=np.float64)
+            aabb = [[round(float(x), 5) for x in b_all.min(axis=0)], [round(float(x), 5) for x in b_all.max(axis=0)]]
 
     if not anchors_list:
         return np.zeros((0, 3), dtype=np.float64), np.zeros((0, 3), dtype=np.float64), None
@@ -498,13 +562,15 @@ def build_silhouette_correction_plan(
             decline_reasons=["no_measurable_silhouette_discrepancy"],
         )
 
-    # Conflict check 1: opposing push/pull signs across different viewpoints
-    # Only flag opposite-sign conflict when view e_neg does NOT agree with e_pos on mode_sign
-    # (allows shifted shapes like a displaced tail where both front & back show the same missing+excess pair).
+    # Conflict check 1: opposing push/pull signs across SAME-AXIS opposite view pairs
+    # (front<->back, left<->right) where contradictory references genuinely conflict.
+    # Orthogonal views (e.g. front vs left of a vertically bent curved limb) are checked
+    # by the 3D vector dot check and projection exit guard below instead of false sign blocks!
     same_sign_by_view = {e["view"]: int(e["pixel_count"]) for e in view_ests}
+    same_axis_pairs = {("front", "back"), ("back", "front"), ("left", "right"), ("right", "left")}
     for e_pos in view_ests:
         for e_neg in opp_sign_ests:
-            if e_pos["view"] != e_neg["view"]:
+            if (e_pos["view"], e_neg["view"]) in same_axis_pairs:
                 ratio = float(e_neg["pixel_count"]) / float(max(1, e_pos["pixel_count"]))
                 same_in_neg_view = same_sign_by_view.get(e_neg["view"], 0)
                 if ratio >= 0.35 and (
@@ -654,7 +720,9 @@ def build_silhouette_correction_plan(
         t_min = core_seeds.min(axis=0)
         t_max = core_seeds.max(axis=0)
         span_norm = float(np.linalg.norm(t_max - t_min)) / diag_world
-        falloff_norm = float(np.clip(max(span_norm * 0.65, shift_norm * 1.85), 0.08, 0.20))
+        min_fn = 0.08
+        max_fn = 0.24 if mode_sign > 0 else 0.20
+        falloff_norm = float(np.clip(max(span_norm * (1.10 if mode_sign > 0 else 0.65), shift_norm * 1.85), min_fn, max_fn))
         plan_mode = "contour_pull"
         target_box_bl = [
             [round(float(x), 5) for x in t_min - 0.005 * diag_world],
@@ -699,18 +767,24 @@ def build_silhouette_correction_plan(
             for ap, dv in zip(ed_arr, dv_arr)
         ]
 
-    # Ensure the peak tip is ALWAYS inside core_seeds and target_box_bl BEFORE constructing mask_spec
+    # Ensure tip AND all significant excess-region anchors are included in core_seeds (prevents pinching!)
     if not is_radial and mode_sign < 0 and len(ed_arr) > 0:
         peak_i = int(np.argmax(dv_mags))
         peak_pt = ed_arr[peak_i]
+        keep_mask = dv_mags >= 0.12 * max_local_d
+        if np.any(keep_mask):
+            core_seeds = ed_arr[keep_mask]
         if not any(float(np.linalg.norm(s - peak_pt)) < 1e-5 for s in core_seeds):
             core_seeds = np.vstack([core_seeds, peak_pt[None, :]])
-            t_min = core_seeds.min(axis=0)
-            t_max = core_seeds.max(axis=0)
-            target_box_bl = [
-                [round(float(x), 5) for x in t_min - 0.008 * diag_world],
-                [round(float(x), 5) for x in t_max + 0.008 * diag_world],
-            ]
+        t_min = core_seeds.min(axis=0)
+        t_max = core_seeds.max(axis=0)
+        target_box_bl = [
+            [round(float(x), 5) for x in t_min - 0.008 * diag_world],
+            [round(float(x), 5) for x in t_max + 0.008 * diag_world],
+        ]
+
+    # Enable guarded local adaptive subdivision on coarse high-strain meshes
+    use_subdiv_std = (len(faces) < 2500) and ((max_local_d / diag_world) >= 0.05)
 
     mask_spec = DeformationMaskSpec(
         target_bounds_blender=target_box_bl,
@@ -737,6 +811,7 @@ def build_silhouette_correction_plan(
         displacement_scale_norm=out_disp_norm,
         target_bounds_blender=mask_spec.target_bounds_blender,
         symmetry_paired=is_sym,
+        adaptive_subdivide=use_subdiv_std,
         notes=notes,
     )
 
@@ -899,6 +974,37 @@ def build_tube_slice_correction_plan(
     if (u_max - u_min) < 0.08 * diag_world:
         return None
 
+    # Axial protrusion guard: skip objects whose silhouette discrepancy sits primarily beyond
+    # the longitudinal tip (requires axial pull via contour_pull, NOT transverse diameter scaling!).
+    if "front" in masks_by_v and "front" in cams:
+        ref_f, al_f, rsc_f, rtx_f, rty_f = masks_by_v["front"]
+        diff_f = ref_f ^ al_f
+        ys_d, xs_d = np.nonzero(diff_f)
+        if len(xs_d) >= 30:
+            cam_f = cams["front"]
+            mw_f = np.asarray(cam_f["matrix_world"], dtype=np.float64)
+            ax_fx = float(np.dot(axis, mw_f[:3, 0]))
+            ax_fy = -float(np.dot(axis, mw_f[:3, 1]))
+            an_f = float(np.hypot(ax_fx, ax_fy))
+            if an_f > 0.3:
+                ax_fx /= an_f
+                ax_fy /= an_f
+                rh_f, rw_f = ref_f.shape
+                hom_c = np.array([[ctr_all[0] * n_scale + n_offset[0], ctr_all[1] * n_scale + n_offset[1], ctr_all[2] * n_scale + n_offset[2], 1.0]])
+                cp_c = (np.asarray(cam_f["projection_matrix"]) @ (np.asarray(cam_f["view_matrix"]) @ hom_c.T)).T[0]
+                wc = cp_c[3] if abs(cp_c[3]) > 1e-8 else 1.0
+                ocx = ((cp_c[0] / wc + 1.0) * 0.5) * ren_res * rsc_f + rtx_f
+                ocy = ((1.0 - cp_c[1] / wc) * 0.5) * ren_res * rsc_f + rty_f
+                dx_d = xs_d.astype(np.float64) - ocx
+                dy_d = ys_d.astype(np.float64) - ocy
+                along = np.abs(dx_d * ax_fx + dy_d * ax_fy)
+                perp = np.abs(-dx_d * ax_fy + dy_d * ax_fx)
+                # If discrepancy extends predominantly along the longitudinal axis AND away from mid-length flanks
+                if float(np.mean(along)) > 1.8 * max(1.0, float(np.mean(perp))) and float(np.percentile(along, 75)) > 0.08 * max(rh_f, rw_f):
+                    # Check if there is a multi-object body nearby (attached axial boss/pod)
+                    if len(per_obj) >= 2 and elong < 1.85:
+                        return None
+
     slice_edges = np.linspace(u_min, u_max, n_slices + 1)
     half_th = 0.5 * (u_max - u_min) / float(n_slices)
     slices_out: list[TubeSliceTarget] = []
@@ -978,6 +1084,20 @@ def build_tube_slice_correction_plan(
             continue
         sc1 = float(np.median(s1_vals)) if s1_vals else 1.0
         sc2 = float(np.median(s2_vals)) if s2_vals else 1.0
+        # Opposite-view consistency check: reject slice if front/back or left/right shifts contradict
+        shifts_by_v: dict[str, np.ndarray] = {}
+        for vw in ("front", "back", "left", "right"):
+            mres_c = _measure_view_slice(vw, pts_sl)
+            if mres_c is None:
+                continue
+            _sc_c, sh_c, tr_c = mres_c
+            sv_c = tr_c * float(np.clip(sh_c, -0.14 * diag_world, 0.14 * diag_world))
+            if float(np.linalg.norm(sv_c)) >= 0.015 * diag_world:
+                shifts_by_v[vw] = sv_c / float(np.linalg.norm(sv_c))
+        for va, vb in (("front", "back"), ("left", "right")):
+            if va in shifts_by_v and vb in shifts_by_v:
+                if float(np.dot(shifts_by_v[va], shifts_by_v[vb])) < -0.25:
+                    return None
         if abs(sc1 - 1.0) >= 0.04 or abs(sc2 - 1.0) >= 0.04 or float(np.linalg.norm(shift_vec)) >= 0.008 * diag_world:
             any_meaningful = True
         slices_out.append(
@@ -1003,7 +1123,10 @@ def build_tube_slice_correction_plan(
     pick_s = np.linspace(0, len(v_ed) - 1, min(16, len(v_ed)), dtype=int)
     seeds_bl = [[round(float(x), 5) for x in pt] for pt in v_ed[pick_s]]
     is_sym, _sym_iou = check_reference_lr_symmetry(comparison)
-    use_subdiv = obj_face_cnt < 900 and any(abs(sl.scale1 - 1.0) > 0.30 or abs(sl.scale2 - 1.0) > 0.30 for sl in slices_out)
+    use_subdiv = (
+        obj_face_cnt < 2500
+        and any(abs(sl.scale1 - 1.0) > 0.25 or abs(sl.scale2 - 1.0) > 0.25 for sl in slices_out)
+    )
 
     mask_spec = DeformationMaskSpec(
         target_bounds_blender=target_box_bl,

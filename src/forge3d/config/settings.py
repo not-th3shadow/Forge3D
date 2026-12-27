@@ -127,6 +127,17 @@ class AppSettings(BaseModel):
     external_vision_model: str = Field(default="local/qwen4")
     vision_worker_python: str = Field(default="")
     auto_checkpoint_steps: bool = Field(default=True)
+    # Milestone 4D resource & refinement governance
+    render_worker_max_rss_mb: int = Field(default=1800, ge=512, le=16384)
+    render_worker_max_jobs: int = Field(default=24, ge=4, le=500)
+    render_worker_idle_timeout_s: float = Field(default=300.0, ge=30.0, le=3600.0)
+    refinement_default_approval_mode: Literal[
+        "suggest_only",
+        "approve_each",
+        "supervised_auto_safe",
+        "bounded_auto_verified",
+    ] = Field(default="suggest_only")
+    refinement_max_disk_mb: int = Field(default=1024, ge=128, le=16384)
     window_geometry_b64: str = Field(default="")
     window_state_b64: str = Field(default="")
     recent_projects: list[str] = Field(default_factory=list)

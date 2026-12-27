@@ -22,6 +22,7 @@ from typing import Any
 
 from forge3d.blender.bridge import BlenderBridge
 from forge3d.core.database import ProjectDatabase
+from forge3d.diagnostics.profiler import StageProfiler
 from forge3d.inspection.comparison import compare_references_to_renders
 from forge3d.inspection.geometry import geometry_result_to_findings, inspect_mesh_geometry
 from forge3d.inspection.hybrid import fuse_hybrid_evidence
@@ -34,7 +35,11 @@ from forge3d.inspection.renderer import (
 from forge3d.inspection.schemas import GeometryInspectionResult, ReferenceComparisonSummary
 from forge3d.refinement.candidates import generate_deformation_candidates
 from forge3d.refinement.clustering import consolidate_findings_to_clusters
-from forge3d.refinement.completion import evaluate_repair_completion
+from forge3d.refinement.completion import (
+    evaluate_repair_completion,
+    measure_surface_quality_diagnostics,
+    measure_view_target_discrepancy,
+)
 from forge3d.refinement.evaluator import compute_candidate_rank_score
 from forge3d.refinement.sandbox import WorkingCopySandbox
 from forge3d.refinement.schemas import (
@@ -97,6 +102,9 @@ class IterativeDeformationRunner:
         known_aligned_camera: bool = False,
         render_resolution: int = 512,
         max_candidates_per_iter: int = 3,
+        render_bridge: BlenderBridge | None = None,
+        profiler: StageProfiler | None = None,
+        progress_cb: Any | None = None,
     ) -> None:
         self.bridge = bridge
         self.blender_executable = blender_executable
@@ -109,6 +117,9 @@ class IterativeDeformationRunner:
         self.known_aligned_camera = known_aligned_camera
         self.render_resolution = render_resolution
         self.max_candidates_per_iter = max_candidates_per_iter
+        self.render_bridge = render_bridge
+        self.profiler = profiler
+        self.progress_cb = progress_cb
 
     def _inspect_mesh(
         self,
@@ -126,9 +137,29 @@ class IterativeDeformationRunner:
             transparent_bg=True,
             fixed_normalization=fixed_norm,
         )
-        ren = render_inspection_for_mesh(mesh_path, self.blender_executable, ren_dir, config=rcfg)
-        comp = compare_references_to_renders(self.reference_paths, ren.files, ov_dir)
+        rt0 = time.monotonic()
+        ren = render_inspection_for_mesh(
+            mesh_path,
+            self.blender_executable,
+            ren_dir,
+            config=rcfg,
+            render_bridge=self.render_bridge,
+        )
+        if self.profiler is not None:
+            self.profiler.record("rendering", (time.monotonic() - rt0) * 1000.0)
+        et0 = time.monotonic()
+        comp = compare_references_to_renders(
+            self.reference_paths,
+            ren.files,
+            ov_dir,
+            known_aligned_camera=self.known_aligned_camera,
+        )
+        if self.profiler is not None:
+            self.profiler.record("evaluation", (time.monotonic() - et0) * 1000.0)
+        gt0 = time.monotonic()
         geo = inspect_mesh_geometry(mesh_path)
+        if self.profiler is not None:
+            self.profiler.record("geometric_analysis", (time.monotonic() - gt0) * 1000.0)
         hyb = fuse_hybrid_evidence(
             tier="quick_deterministic",
             geometry_findings=geometry_result_to_findings(geo),
@@ -138,13 +169,36 @@ class IterativeDeformationRunner:
             mesh_path=mesh_path,
         )
         clusters = consolidate_findings_to_clusters(hyb.findings, geometry=geo, comparison=comp)
+        deform_cls = self._filter_deform_clusters(clusters)
+        return geo, comp, ren, deform_cls
+
+    @staticmethod
+    def _filter_deform_clusters(clusters: list[DefectCluster]) -> list[DefectCluster]:
         deform_cls = [
             c
             for c in clusters
             if c.defect_class in ("excess_silhouette", "missing_silhouette", "duplicated_asymmetry", "unintentional_symmetry")
         ]
         deform_cls.sort(key=lambda c: (float(c.area_ratio), float(c.detector_confidence)), reverse=True)
-        return geo, comp, ren, deform_cls
+        return deform_cls
+
+    def _clusters_from_comp(
+        self,
+        geo: GeometryInspectionResult,
+        comp: ReferenceComparisonSummary,
+        ren: InspectionRenderResult,
+        mesh_path: Path,
+    ) -> list[DefectCluster]:
+        hyb = fuse_hybrid_evidence(
+            tier="quick_deterministic",
+            geometry_findings=geometry_result_to_findings(geo),
+            comparison=comp,
+            render_result=ren,
+            reference_paths=self.reference_paths,
+            mesh_path=mesh_path,
+        )
+        clusters = consolidate_findings_to_clusters(hyb.findings, geometry=geo, comparison=comp)
+        return self._filter_deform_clusters(clusters)
 
     def _build_best_plan(
         self,
@@ -156,7 +210,9 @@ class IterativeDeformationRunner:
         """Return safe candidate plans ordered tube-first for multi-flank/curved limbs, or conflict reason."""
         safe_plans: list[tuple[DefectCluster, SilhouetteCorrectionPlan]] = []
 
-        # First check any direct multi-view conflict across ALL detected clusters
+        # Always check standard silhouette plans first, tracking any conflict reasons
+        conflict_reasons: list[str] = []
+        hard_opp_sign = False
         for cl in clusters[:3]:
             pl_std = build_silhouette_correction_plan(
                 cluster=cl,
@@ -167,11 +223,15 @@ class IterativeDeformationRunner:
                 known_aligned_camera=self.known_aligned_camera,
             )
             if pl_std.conflict_detected:
-                return [], "; ".join(pl_std.decline_reasons)
+                if any("_opposite_sign" in r for r in pl_std.decline_reasons):
+                    hard_opp_sign = True
+                conflict_reasons.extend(pl_std.decline_reasons)
+                continue
             if pl_std.safe:
                 safe_plans.append((cl, pl_std))
 
-        # Check tube-slice planner across all clusters (handles tapers, curved horns, tails, parallel tubes!)
+        # Check tube-slice planner BEFORE aborting on opposite-sign (shifted curved limbs have
+        # consistent front+back tube slices, while true conflicts return None from tube_slice!)
         tube_plan = build_tube_slice_correction_plan(
             clusters=clusters,
             mesh_path=mesh_path,
@@ -181,12 +241,13 @@ class IterativeDeformationRunner:
             known_aligned_camera=self.known_aligned_camera,
         )
         if tube_plan is not None and tube_plan.safe:
-            # Prefer tube-slice plan FIRST when detected (multi-flank + centerline aware!)
             t_cl = clusters[0]
             if tube_plan.defect_class:
                 matched = next((c for c in clusters if c.defect_class == tube_plan.defect_class), clusters[0])
                 t_cl = matched
             safe_plans.insert(0, (t_cl, tube_plan))
+        elif hard_opp_sign or (conflict_reasons and not safe_plans):
+            return [], "; ".join(conflict_reasons)
 
         if not safe_plans:
             if clusters:
@@ -228,10 +289,21 @@ class IterativeDeformationRunner:
         res.initial_iou = orig_iou
         res.final_iou = orig_iou
 
-        # Union of original defective view bboxes for honest completion tracking across ALL iterations
+        # Union of original defective view bboxes for overlay + independent per-defect tracking list
         orig_tboxes: dict[str, list[float]] = {}
-        for cl in cur_clusters:
-            for vw, bb in (cl.bboxes_by_view or {}).items():
+        tracked_defects: list[dict[str, Any]] = []
+        for idx_c, cl in enumerate(cur_clusters):
+            c_bbs = {vw: list(bb) for vw, bb in (cl.bboxes_by_view or {}).items() if len(bb) == 4}
+            if not c_bbs and cl.primary_view and cl.bbox_2d_norm and len(cl.bbox_2d_norm) == 4:
+                c_bbs[cl.primary_view] = list(cl.bbox_2d_norm)
+            tracked_defects.append({
+                "defect_id": cl.cluster_id or f"def_{idx_c + 1}",
+                "defect_class": cl.defect_class,
+                "primary_view": cl.primary_view,
+                "anatomical_side": cl.anatomical_side,
+                "bboxes_by_view": c_bbs,
+            })
+            for vw, bb in c_bbs.items():
                 if vw not in orig_tboxes:
                     orig_tboxes[vw] = list(bb)
                 else:
@@ -247,52 +319,68 @@ class IterativeDeformationRunner:
         global_step_idx = 0
         best_overall_iou = orig_iou
         best_overall_glb: Path | None = None
+        last_comp_ev: CompletionEvaluation | None = None
 
         for it in range(1, self.config.max_iterations + 1):
             elapsed = time.monotonic() - t0
             if elapsed >= self.config.max_wall_seconds:
                 res.stop_reason = f"wall_budget_exhausted({elapsed:.1f}s)"
                 break
+            if self.progress_cb is not None:
+                try:
+                    self.progress_cb(it, self.config.max_iterations, "planning")
+                except Exception:
+                    pass
             if not cur_clusters:
-                # If we already accepted edits but strict completion criteria are not yet met,
-                # synthesize a residual target cluster from the remaining discrepancy bbox so
-                # multi-step refinement doesn't stop prematurely when area_ratio drops below CV's 2.2% floor!
+                # Synthesize residual follow-up clusters strictly for UNRESOLVED individual tracked defects
+                # (never merge two distinct defects into one box so fixing A can never hide unresolved B!).
                 if (
                     res.accepted_any
-                    and (res.best_completion is None or not res.best_completion.all_criteria_met)
+                    and (last_comp_ev is None or not last_comp_ev.all_criteria_met)
                     and it <= self.config.max_iterations
-                    and orig_tboxes
+                    and tracked_defects
                 ):
                     from forge3d.refinement.schemas import EvidenceQuality, EvidenceTier, LocalizationAccuracyClass
-                    from forge3d.refinement.completion import measure_view_target_discrepancy
 
-                    best_vw = ""
-                    best_ex = 0.0
-                    best_mi = 0.0
-                    best_tot = 0.0
-                    for vr in cur_comp.views:
-                        if vr.view not in orig_tboxes:
+                    unresolved_ids = {
+                        dr.defect_id for dr in (last_comp_ev.per_defect_results if last_comp_ev else []) if not dr.resolved
+                    }
+                    synth_list: list[DefectCluster] = []
+                    for td in tracked_defects:
+                        if unresolved_ids and td["defect_id"] not in unresolved_ids:
                             continue
-                        dm_v = measure_view_target_discrepancy(vr, orig_tboxes[vr.view])
-                        if dm_v["diff_px"] > best_tot:
-                            best_tot = dm_v["diff_px"]
-                            best_vw = vr.view
-                            best_ex = dm_v["excess_px"]
-                            best_mi = dm_v["missing_px"]
-                    if best_vw and best_tot >= 18.0:
-                        dcls_r = "excess_silhouette" if best_ex >= best_mi else "missing_silhouette"
-                        cur_clusters = [
-                            DefectCluster(
-                                defect_class=dcls_r,
-                                primary_view=best_vw,
-                                corroborating_views=list(orig_tboxes.keys()),
-                                bbox_2d_norm=list(orig_tboxes[best_vw]),
-                                bboxes_by_view={k: list(v) for k, v in orig_tboxes.items()},
-                                evidence_tier=EvidenceTier.TIER_1_VERIFIED,
-                                evidence_quality=EvidenceQuality.CV_CORROBORATED,
-                                localization_class=LocalizationAccuracyClass.CV_MASK_ANCHORED,
+                        t_bbs = td.get("bboxes_by_view") or {}
+                        best_vw = ""
+                        best_ex = 0.0
+                        best_mi = 0.0
+                        best_tot = 0.0
+                        for vr in cur_comp.views:
+                            if vr.view not in t_bbs:
+                                continue
+                            dm_v = measure_view_target_discrepancy(vr, t_bbs[vr.view], pad_norm=0.035)
+                            if dm_v["diff_px"] > best_tot:
+                                best_tot = dm_v["diff_px"]
+                                best_vw = vr.view
+                                best_ex = dm_v["excess_px"]
+                                best_mi = dm_v["missing_px"]
+                        if best_vw and best_tot >= 16.0:
+                            dcls_r = "excess_silhouette" if best_ex >= best_mi else "missing_silhouette"
+                            synth_list.append(
+                                DefectCluster(
+                                    cluster_id=td["defect_id"],
+                                    defect_class=dcls_r,
+                                    primary_view=best_vw,
+                                    corroborating_views=list(t_bbs.keys()),
+                                    anatomical_side=td.get("anatomical_side", ""),
+                                    bbox_2d_norm=list(t_bbs[best_vw]),
+                                    bboxes_by_view={k: list(v) for k, v in t_bbs.items()},
+                                    evidence_tier=EvidenceTier.TIER_1_VERIFIED,
+                                    evidence_quality=EvidenceQuality.CV_CORROBORATED,
+                                    localization_class=LocalizationAccuracyClass.CV_MASK_ANCHORED,
+                                )
                             )
-                        ]
+                    if synth_list:
+                        cur_clusters = synth_list
                     else:
                         res.stop_reason = "converged_no_remaining_clusters"
                         break
@@ -325,6 +413,23 @@ class IterativeDeformationRunner:
                             res.stop_reason = "oscillation_detected"
                             break
 
+            # Save ONE shared pre-edit checkpoint for all candidates in this iteration (reused across dry runs!)
+            shared_pre_ckpt = self.sandbox.checkpoints_dir / f"iter_{it:02d}_pre.blend"
+            try:
+                self.bridge.execute_tool("reset_scene", {}, timeout=30.0)
+                self.bridge.execute_tool(
+                    "import_model",
+                    {"path": str(self.sandbox.accepted_glb_path), "merge_vertices": True, "import_shading": "NORMALS"},
+                    timeout=60.0,
+                )
+                ckpt_t0 = time.monotonic()
+                self.bridge.execute_tool("save_checkpoint", {"path": str(shared_pre_ckpt), "preview_glb_path": ""}, timeout=60.0)
+                if self.profiler is not None:
+                    self.profiler.record("checkpoint_persistence", (time.monotonic() - ckpt_t0) * 1000.0)
+                self.sandbox.set_base_blend(shared_pre_ckpt)
+            except Exception:
+                shared_pre_ckpt = None  # type: ignore[assignment]
+
             # Try up to 2 safe plans (tube-slice first, then contour/radial fallback)
             iter_iou_bef = float(cur_comp.mean_silhouette_iou or 0.0)
             best_tx: RepairTransaction | None = None
@@ -337,14 +442,22 @@ class IterativeDeformationRunner:
             all_txs: list[RepairTransaction] = []
 
             for cl_try, pl_try in plans[:2]:
+                cg_t0 = time.monotonic()
                 cands = generate_deformation_candidates(
                     pl_try,
                     max_candidates=self.max_candidates_per_iter,
                     max_displacement_norm=min(0.16, self.config.max_cumulative_displacement_norm),
                     step_scale=step_scale,
                 )
+                if self.profiler is not None:
+                    self.profiler.record("candidate_generation", (time.monotonic() - cg_t0) * 1000.0)
                 for clbl, cparams in cands:
                     global_step_idx += 1
+                    if self.progress_cb is not None:
+                        try:
+                            self.progress_cb(it, self.config.max_iterations, f"{pl_try.mode}:{clbl}")
+                        except Exception:
+                            pass
                     prop = RepairProposal(
                         cluster_id=cl_try.cluster_id,
                         defect_class=cl_try.defect_class,
@@ -375,6 +488,10 @@ class IterativeDeformationRunner:
                         dry_run_no_commit=True,
                         preserve_candidate_glb=True,
                         allow_partial_repair_acceptance=True,
+                        render_bridge=self.render_bridge,
+                        shared_pre_ckpt=shared_pre_ckpt,
+                        profiler=self.profiler,
+                        known_aligned_camera=self.known_aligned_camera,
                     )
                     cstep, cver = tx.execute()
                     all_txs.append(tx)
@@ -459,23 +576,35 @@ class IterativeDeformationRunner:
             if best_pl.direction_blender and len(best_pl.direction_blender) == 3:
                 prev_dir_vec = tuple(float(x) for x in best_pl.direction_blender)
 
-            # Re-render & re-inspect fresh state with identical frozen cameras
-            cur_geo, cur_comp, cur_ren, cur_clusters = self._inspect_mesh(
-                self.sandbox.accepted_glb_path, f"{it:03d}", fixed_norm
-            )
-            # Optional T1 masked Taubin relaxation polish when tube_slice_correct introduces minor faceting
-            if best_pl.mode == "tube_slice_correct" and best_pl.mask_spec is not None:
-                from forge3d.refinement.completion import measure_surface_faceting_regression
+            # Reuse winning candidate's exact rendered/inspected state (ZERO duplicate Blender render!)
+            if best_tx.after_geo is not None and best_tx.after_comp is not None and best_tx.after_renders is not None:
+                cur_geo = best_tx.after_geo
+                cur_comp = best_tx.after_comp
+                cur_ren = best_tx.after_renders
+                cur_clusters = self._clusters_from_comp(cur_geo, cur_comp, cur_ren, self.sandbox.accepted_glb_path)
+            else:
+                cur_geo, cur_comp, cur_ren, cur_clusters = self._inspect_mesh(
+                    self.sandbox.accepted_glb_path, f"{it:03d}", fixed_norm
+                )
 
-                n_fac, _n_sev, _c_sm = measure_surface_faceting_regression(orig_glb, self.sandbox.accepted_glb_path)
-                if n_fac > 4:
+            # Universal T1 tangential Taubin relaxation polish when ANY accepted deformation introduces faceting or curvature spikes
+            if best_pl.mask_spec is not None:
+                sq_chk = measure_surface_quality_diagnostics(
+                    orig_glb,
+                    self.sandbox.accepted_glb_path,
+                    after_renders=cur_ren,
+                    target_bboxes_by_view=orig_tboxes,
+                )
+                n_fac = int(sq_chk["new_faceting_edges"])
+                n_curv = int(sq_chk["curvature_discontinuity_delta"])
+                if n_fac > 4 or n_curv > 6:
                     try:
                         r_pre = self.sandbox.accepted_glb_path
                         self.bridge.execute_tool("reset_scene", {}, timeout=30.0)
                         self.bridge.execute_tool("import_model", {"path": str(r_pre), "merge_vertices": True, "import_shading": "NORMALS"}, timeout=60.0)
                         self.bridge.execute_tool(
                             "relax_and_smooth_region",
-                            {"mask_spec": best_pl.mask_spec.model_dump(), "passes": 2, "smoothing_factor": 0.22},
+                            {"mask_spec": best_pl.mask_spec.model_dump(), "passes": 2, "smoothing_factor": 0.24},
                             timeout=60.0,
                         )
                         pol_glb = self.sandbox.run_dir / f"pol_{it:02d}.glb"
@@ -484,10 +613,13 @@ class IterativeDeformationRunner:
                         self.bridge.execute_tool("export_blend", {"path": str(pol_bl)}, timeout=60.0)
                         if pol_glb.exists():
                             p_geo, p_comp, p_ren, p_cls = self._inspect_mesh(pol_glb, f"{it:03d}p", fixed_norm)
-                            p_fac, _p_sev, _ = measure_surface_faceting_regression(orig_glb, pol_glb)
+                            p_sq = measure_surface_quality_diagnostics(
+                                orig_glb, pol_glb, after_renders=p_ren, target_bboxes_by_view=orig_tboxes
+                            )
+                            improved_q = (int(p_sq["new_faceting_edges"]) < n_fac) or (int(p_sq["curvature_discontinuity_delta"]) < n_curv)
                             if (
                                 float(p_comp.mean_silhouette_iou or 0.0) >= float(cur_comp.mean_silhouette_iou or 0.0) - 0.002
-                                and p_fac < n_fac
+                                and improved_q
                             ):
                                 self.sandbox.promote_candidate_atomically(pol_glb, pol_bl if pol_bl.exists() else None, best_tx.step_index)
                                 cur_geo, cur_comp, cur_ren, cur_clusters = p_geo, p_comp, p_ren, p_cls
@@ -496,7 +628,7 @@ class IterativeDeformationRunner:
             iter_iou_aft = float(cur_comp.mean_silhouette_iou or iter_iou_bef)
             gain = iter_iou_aft - iter_iou_bef
 
-            # Evaluate strict defect-resolution completion against immutable ORIGINAL!
+            # Evaluate strict defect-resolution + surface-quality + per-defect completion against immutable ORIGINAL!
             comp_ev = evaluate_repair_completion(
                 original_comp=orig_comp,
                 after_comp=cur_comp,
@@ -504,9 +636,12 @@ class IterativeDeformationRunner:
                 after_mesh_path=self.sandbox.accepted_glb_path,
                 target_bboxes_by_view=orig_tboxes,
                 corroborating_views=list(best_pl.corroborating_views or []),
+                tracked_defects=tracked_defects,
+                after_renders=cur_ren,
                 protected_intact=best_ver.protected_eval.intact,
                 mesh_integrity_ok=all(c.passed for c in best_ver.category_checks),
             )
+            last_comp_ev = comp_ev
 
             preview_p = ""
             if save_iter_previews:

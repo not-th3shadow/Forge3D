@@ -8,9 +8,9 @@ This file documents the invariants, architecture, commands, and workflows that A
 
 **Forge3D** is a local, offline-first, AI-assisted 3D asset creation studio for **Windows 11**, built with **PySide6**, an **OpenGL 3.3 Core** viewport, an authenticated **Blender 5.2 LTS** IPC bridge, isolated local **Hunyuan3D-2mv** image-to-3D generation, and Phase 3 geometry/silhouette inspection & local VLM infrastructure.
 
-- **Current State**: Phase 1 / 1.1 (foundation & Blender bridge), Phase 2 / 2.1 (local AI generation, async desktop & recovery), Phase 3A–3E (hybrid deterministic+CV+advisory VLM inspection), and **Phase 4 Milestones 4A, 4A.1, 4B & 4C** (transactional deterministic-first refinement engine, guarded Blender 5.2 repair/deformation/relaxation ops, GLB export fidelity & manifold-safe degenerate collapse, render-vs-geometric topology separation, geodesic vertex-group masks, DT-gradient multi-view silhouette & tube-slice correction, strict 8-gate completion criteria, bounded multi-step iterative refinement, bounded multi-candidate search, residual embedded-stub cleanup, supervised `suggest_only` real-world proposal cards, frozen-camera standalone embedded HTML proofs, SQLite refinement persistence, and crash recovery) are **complete and verified**.
-- **Active Gate**: **Milestone 4D** (Live Blender `Forge3D_Refined` sync, 4-mode Approval Workspace UI, before/after comparison controls, checkpoint timeline, Pause/Stop/E-Stop rollback UI, and resource/budget governance) is **pending explicit user approval**.
-- **Scope Rule**: Do **not** download additional models/runtimes or begin Milestone 4D, Phase 4.5, or texturing unless the user explicitly asks.
+- **Current State**: Phase 1 / 1.1 (foundation & Blender bridge), Phase 2 / 2.1 (local AI generation, async desktop & recovery), Phase 3A–3E (hybrid deterministic+CV+advisory VLM inspection), and **Phase 4 Milestones 4A, 4A.1, 4B, 4C, 4C.1 & 4D** (transactional deterministic-first refinement engine, guarded Blender 5.2 repair/deformation/relaxation ops, GLB export fidelity & manifold-safe degenerate collapse, render-vs-geometric topology separation, geodesic vertex-group masks, DT-gradient multi-view silhouette & tube-slice correction, strict 8-gate + independent per-defect & surface-quality completion criteria, canonical `Red=Missing, Blue=Excess` discrepancy semantics & inverse-registered proposal cards, paired contour-shift detection preventing blind trimming, bounded multi-step iterative refinement with `StageProfiler` & `ManagedRenderWorker` boundary recycling, interactive `Refine Studio` UI with 4 approval modes, non-destructive `dry_run_no_commit` previews, persistent branching SQLite `refinement_timeline`/`refinement_rejections`, OpenGL 3.3 Core `normals`/`curvature`/draggable `wipe` comparison & 3D overlays, live Blender `Forge3D_Refined` sync with manual-edit conflict detection & disconnect recovery, and frozen-camera standalone embedded HTML proofs) are **complete and verified**.
+- **Active Gate**: **Phase 4 Complete (4A–4D)** — Phase 4.5 (Regional Reconstruction), Phase 5 (Texturing), and subsequent phases are **pending explicit user approval**.
+- **Scope Rule**: Do **not** download additional models/runtimes or begin Phase 4.5, Phase 5, texturing, or rigging unless the user explicitly asks.
 
 ---
 
@@ -86,22 +86,22 @@ Forge3D/
   src/forge3d/
     config/                       # AppSettings (atomic Pydantic v2) & structured logging
     core/                         # Domain models & SQLite WAL database
-    diagnostics/                  # Stage timers & GuiResponsivenessWatchdog
+    diagnostics/                  # Stage timers, StageProfiler & GuiResponsivenessWatchdog
     hardware/                     # Hardware detection, live VRAM monitor & GpuResourceManager
     project/                      # Atomic ProjectManager, recovery & safe non-overwriting exporter
     models/                       # Model catalog, resumable HTTP Range downloader & ModelManagerService
     generation/                   # Preprocessing, O(F) validator, worker_server, job runner & backends/
     inspection/                   # Standardized render wrapper, O(F) geometry, silhouette comparison,
                                   #   depth-aware regions, reports, scoring, HTML/JSON export, agent_interface
-    refinement/                   # Phase 4A–4C sandbox, clustering, authority gate, cutter, evaluator, completion,
+    refinement/                   # Phase 4A–4D sandbox, clustering, authority gate, cutter, evaluator, completion,
                                   #   iterative, silhouette_solver, candidates, residuals, RepairTransaction, RefinementEngine,
-                                  #   visual_report / _4b / _4c & eval-only fixtures / _4b / _4c
+                                  #   worker_pool, blender_sync, session, session_worker, visual_report/_4b/_4c & eval-only fixtures/_4b/_4c/_4c1
     vision/                       # Prompts, structured inspector, vision_worker_server & backends/
     references/                   # 9 canonical slots & OpenCV non-destructive processor
     tools/                        # Allowlisted Pydantic-validated ToolRegistry
     blender/                      # Detector, IPC protocol/client, PID process manager & bridge
-    viewport/                     # O(F) NumPy MeshLoader, OrbitCamera & OpenGL 3.3 Core GLViewportWidget
-    ui/                           # Theme, icons, async_tasks, MainWindow, pages/ & widgets/
+    viewport/                     # O(F) NumPy MeshLoader, OrbitCamera & OpenGL 3.3 Core GLViewportWidget (incl. normals/curvature/wipe/3D overlays)
+    ui/                           # Theme, icons, async_tasks, MainWindow, pages/ & widgets/ (incl. RefineWorkspacePanel, Approval/Sync dialogs, Timeline)
   tests/                          # Unit, Blender integration, UI smoke & real-GPU GL validation suites
   launch_forge3d.ps1              # PowerShell launcher
   launch_forge3d.bat              # Double-click Windows launcher
@@ -134,6 +134,17 @@ $env:QT_QPA_PLATFORM = "offscreen"
 Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
 .\.venv\Scripts\python.exe -m pytest -v tests/test_gl_desktop_validation.py
 ```
+
+### Permanent 4-Tier Testing Efficiency Workflow
+
+Use the narrowest tier matching your change. Never repeatedly run the full geometry suite during routine UI development, and never weaken final acceptance or safety gates:
+
+| Tier | Target Time | Scope | Representative Commands |
+| --- | --- | --- | --- |
+| **Tier 1 — Rapid checks** | `< 30 s` | Unit checks, schema/authority guards, offscreen UI smoke tests | `pytest -v tests/test_phase4d_unit.py` |
+| **Tier 2 — Targeted validation** | `1–5 min` | Selected fixtures (`--only`) and affected Blender integration paths | `pytest -v tests/test_phase4d_blender_integration.py` · `run_phase4c1_validation.py --stage dev --only <name>` |
+| **Tier 3 — Feature validation** | `5–15 min` | Representative cases, safety scenarios, real-GPU visual acceptance | `python scripts/run_phase4d_validation.py` |
+| **Tier 4 — Comprehensive** | Full run / overnight | Reserved for milestone closure, shared architecture changes, release readiness | Full `pytest -v` + `tests/test_gl_desktop_validation.py` + `run_phase4c1_validation.py --stage all` |
 
 ### Locating `git` on Windows
 If `git` is not on `PATH` and GitHub Desktop is installed:

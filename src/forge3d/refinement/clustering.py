@@ -94,6 +94,8 @@ def _infer_defect_class(f: InspectionFinding) -> str:
             return "self_intersection"
         return cat
 
+    if "contour_deviation" in cat or "paired_contour_shift" in dm:
+        return "contour_deviation"
     if "filled_opening" in cat or "filled_opening" in dm:
         return "filled_opening"
     if "extra_opening" in cat or "extra_opening" in dm:

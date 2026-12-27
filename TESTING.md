@@ -32,6 +32,21 @@ Run the entire suite from `d:\Forge3D`:
 | `tests/test_phase4b_blender_integration.py` | `blender` | 3 real headless Blender 5.2 tests: FingerA/FingerB 5 mm gap geodesic isolation, vertex-group rebuild & round-trip stability, and embedded stub cleanup preserving protected body |
 | `tests/test_phase4c_unit.py` | unit | 7 tests: Phase 4C ToolRegistry schemas, strict completion criteria blocking high-IoU incomplete repairs, faceting regression spike detection, L/R reference symmetry check, 1D-run adjacent-surface isolation, tube-slice candidate scaling/subdivision, and bounded iterative config defaults |
 | `tests/test_phase4c_blender_integration.py` | `blender` | 2 real headless Blender 5.2 tests: `tube_slice_correct` scaling target tube while locking adjacent neighbor, and `relax_and_smooth_region` preserving locked & sharp boxes |
+| `tests/test_phase4c1_unit.py` | unit | 6 tests: canonical Red=Missing/Blue=Excess color parity across overlay & remaining-diff, inverse-registration ROI mapping, unclipped proposal card w/ footer, per-defect completion blocking unresolved 2nd defect, concave crater/spike diagnostics, and `StageProfiler`/cached-mask immutability |
+| `tests/test_phase4c1_blender_integration.py` | `blender` | 2 real headless Blender 5.2 tests: persistent `render_bridge` matching subprocess cameras & silhouettes, and tangential Taubin `relax_and_smooth_region` preserving locked region & sharp box |
+| `tests/test_phase4d_unit.py` | unit + `ui` | 7 tests: paired contour-shift detection (`contour_deviation`, never blind trim), 4 approval modes & AI-only hard block, non-bypassable `can_accept` & stale invalidation, branching timeline/return-to-original preserving history & restart persistence, conflict detection & disconnect recovery, `RefineWorkspacePanel` offscreen UI interactions |
+| `tests/test_phase4d_blender_integration.py` | `blender` | 2 real headless Blender 5.2 tests: `Forge3D_Refined` sync/conflict block/pull preserving `UserKeepCube`, and `ManagedRenderWorker` safe boundary-only recycling |
+
+## 2. Permanent 4-Tier Testing Efficiency Workflow
+
+Use the lowest tier that covers the code you changed. Never weaken final acceptance or safety gates, and avoid re-running hour-scale geometry suites during routine UI development:
+
+| Tier | Target Runtime | Purpose | Commands |
+| --- | --- | --- | --- |
+| **Tier 1 — Rapid checks** | `< 30 s` | Unit checks, authority/schema guards, offscreen UI smoke tests | `pytest -v tests/test_phase4d_unit.py` (`1.81s`) · `pytest -v -m "not blender and not ui"` |
+| **Tier 2 — Targeted validation** | `1–5 min` | Selected fixtures (`--only`, `--stage`) and affected Blender integration paths | `pytest -v tests/test_phase4d_blender_integration.py` · `run_phase4c1_validation.py --stage dev --only <case>` |
+| **Tier 3 — Feature validation** | `5–15 min` | Representative workflows, safety scenarios, real-GPU visual acceptance | `python scripts/run_phase4d_validation.py` (`166.61s`) |
+| **Tier 4 — Comprehensive validation** | Closure / overnight | Milestone closure, significant shared architecture changes, release readiness | Full `pytest -v` + `tests/test_gl_desktop_validation.py` + `run_phase4c1_validation.py --stage all` |
 
 ## 4. Phase 3 Verification Results (2026-12-26, RTX 4070 Ti SUPER)
 
@@ -337,3 +352,61 @@ Measured on visible PySide6 + OpenGL 3.3 Core window (RTX 4070 Ti SUPER) with co
 
   - **Real-World Supervised Proposals (`suggest_only`, 0 real edits, all 4 sources SHA-256 intact)**: `Treasure Chest Test` (`iou=0.926`, proposal cards), `Drake Creature Test` (`iou=0.886`, proposal cards), `Scout Human Test` (`79,974v/159,948t`, 4 refs, read-only), `Scout Head Test` (`287,012v/573,964t`, 4 refs, read-only).
 - **Standalone Embedded Report**: `milestone4c_proof/milestone4c_report.html` (`11.63 MB` / `12,194,894 B`, all PNGs base64-embedded).
+
+## 9. Milestone 4C.1 Surface Quality, Evaluation Integrity, Performance & Real-World Readiness Verification (2026-12-26)
+
+- **Offscreen Full Regression Suite**: **`115 passed, 1 skipped in 147.90s`** (`test_real_desktop_opengl_and_ui_validation` skipped offscreen).
+- **Phase 4C + 4C.1 Tier 1 + Tier 2 Suite**: **`17 passed in 19.69s`**.
+- **Real-GPU OpenGL 3.3 Core Desktop (`tests/test_gl_desktop_validation.py`)**: **`3 passed in 7.95s`**.
+- **Visible Desktop Validation (`scripts/validate_phase3_desktop.py`)**: **`max_stall_ms=227.2 ms`, `stalls_over_250ms=0`, `gl_errors=0`** (`5` findings, `8.75s`, `mean_iou=0.9263`), `0` orphaned `blender`/`llama-server` processes.
+- **Profiler Comparison (`scripts/profile_phase4c_bottlenecks.py`, `def_incorrect_taper`, `def_outward_bulge`, `h4c_multi_defect_twin_bulge_dent` + `Treasure Chest Test` copy)**:
+
+| Bucket | Baseline (s) | Base % | Post-Opt (s) | Post % | Speedup / Δ |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `blender_init` | `2.24` | `1.0%` | `4.48` | `3.7%` | `+2.24s` *(2nd persistent bridge)* |
+| `mesh_import_export` | `2.67` | `1.2%` | `6.02` | `5.0%` | `+3.35s` |
+| `rendering` | **`191.85`** | **`86.1%`** | **`84.46`** | **`70.4%`** | **`2.27× faster`** |
+| `geometric_analysis` | `2.63` | `1.2%` | `3.91` | `3.3%` | `+1.28s` |
+| `evaluation` | `22.83` | `10.2%` | `20.69` | `17.3%` | `1.10× faster` *(+3D quality/cavity)* |
+| `checkpoint_persistence` | `0.67` | `0.3%` | `0.35` | `0.3%` | **`1.93× faster`** |
+| **Total Wall Time** | **`228.92s`** | — | **`121.12s`** | — | **`1.89× faster`** |
+
+- **Tier 3 Frozen Validation (`scripts/run_phase4c1_validation.py --stage all`, `1,592.01s` vs 4C's `3,364.41s` = `2.11×` faster; peak tree RSS `4,414.7 MB`, VRAM `3,378 MB`, `all_originals_intact=True`, `ai_only_authorized_count=0`)**:
+  - **Key Outcome Shifts vs 4C**: `def_distorted_tail` → **`fully_repaired`** (`0.902→0.983`, `83.8%`, `fac=+1`, `cav=0.00`); `holdout_organic_shoulder_bulge` → **`fully_repaired`** (`0.958→0.989`, `80.6%`, `fac=+0`, `cav=0.00`); `h4c_multi_defect_twin_bulge_dent` honestly reclassified → `improved_but_incomplete` (`0.957→0.989`, `79.7%`, `fac=+0`, `cav=0.25`, **`unresolved_individual_defects(1/2)`**); `def_hard_mechanical_edges` `fac=+0` (down from `+33`); `def_oversized_protrusion` `0.965→0.988`, `fac=+29` (down from `+60`), `cav=0.00`; `holdout_close_fingers_isolation` `0.818→0.988` (`96.3%`, `fac=+0`, `cav=0.00`).
+  - **Negative Controls / Rollbacks / Residuals**: **`4/4`** negative controls PASS, **`6/6`** unsafe rollbacks PASS, **`2/3`** residual seam cases `fully_repaired` (`1/3` `improved_but_incomplete`).
+  - **Fresh Unseen 4C.1 Holdouts (code frozen, reported separately — `4/4` `improved_but_incomplete`)**:
+    - `h4c1_dual_asymmetric_bulge_dent`: `0.959→0.990 (+0.031)`, `77.2%`, `fac=+0`, `cav=0.30` *(cavity gate caught shallow pocket)*
+    - `h4c1_beveled_bracket_protrusion`: `0.951→0.973 (+0.022)`, `49.4%`, `fac=+2`, `cav=0.00` *(beveled bracket untouched)*
+    - `h4c1_s_curved_tail_twist`: `0.923→0.974 (+0.051)`, `72.8%`, `fac=+4`, `cav=0.00`
+    - `h4c1_nested_collar_gap_isolation`: `0.812→0.925 (+0.113)`, `61.3%`, `fac=+18`, `cav=1.00` *(collar locked `0.000000`)*
+  - **Real-World Disposable-Copy `T0` Hygiene & Export Fidelity**:
+    - `Treasure Chest Test`: **`PASS`** (`8,896,364→8,894,276 B`, `rv: 247,094→247,037`, `deg: 52→0`, `bd: 0→0`, `nrm_ok=True`)
+    - `Drake Creature Test`: **`PASS`** (`27,776,952→27,738,456 B`, `rv: 771,564→770,501`, `deg: 1,022→5`, `bd: 0→0`, `nrm_ok=True`)
+    - All 4 source assets (`Treasure Chest Test`, `Drake Creature Test`, `Scout Human Test`, `Scout Head Test`) SHA-256 byte-identical.
+- **Standalone Embedded Report**: `milestone4c1_proof/milestone4c1_report.html` (`19.40 MB`, all PNGs base64-embedded).
+
+## 10. Milestone 4D Interactive Refine Studio, Live Blender Sync & Resource Management Verification (2026-12-26)
+
+- **Tier 1 (`tests/test_phase4d_unit.py`)**: **`7 passed in 1.81s`** (offscreen).
+- **Tier 2 (`tests/test_phase4d_blender_integration.py`)**: **`2 passed`** (real headless Blender 5.2 `Forge3D_Refined` sync/conflict block/pull preserving `UserKeepCube`, and `ManagedRenderWorker` safe boundary-only recycling).
+- **Tier 4 Offscreen Full Regression Suite**: **`124 passed, 1 skipped in 155.91s`** (`test_real_desktop_opengl_and_ui_validation` skipped offscreen).
+- **Real-GPU OpenGL 3.3 Core Desktop (`tests/test_gl_desktop_validation.py`)**: **`3 passed in 7.78s`**, `0` orphan `blender`/`llama-server` processes.
+- **Tier 3 Real-GPU Visual Acceptance (`scripts/run_phase4d_validation.py`, `PASS`, `166.61s`, `max_stall_ms=995.2 ms`, `stalls_over_250ms=0`, `gl_errors=0`, `orphans=[]`)**:
+
+| Check | Status | Measured Detail |
+| --- | :---: | --- |
+| `drake_tail_shift_classification` | PASS | `class=contour_deviation, op=deform_localized_region, tier=T2` (paired Red+Blue shift, NOT trimming) |
+| `drake_t0_hygiene_preview_accept` | PASS | Accepted `T0` checkpoint `ckpt_076982be85ef` (`deg 1022→5 · dup 95→0`) |
+| `stale_approval_rejected` | PASS | `can_accept=False`, `proposal_stale:active_mesh_changed_reinspect_required` |
+| `blender_disconnect_recovery` | PASS | `state=disconnected, connected=False, checkpoints_intact=3` |
+| `blender_refined_sync_conflict_pull` | PASS | `synced=True, conflict_blocked=True, pulled=blender_manual_20261226_185132.glb` |
+| `managed_render_worker_recycle` | PASS | `peak_rss=870.84MB, recycles=1, last_reason=validation_recycle_proof` |
+| `return_to_original_preserves_history` | PASS | `timeline_entries=3`, returned to `20261226_021211_hunyuan3d-2mv_c1_s42_b7a4dc.glb` |
+| `chest_t0_hygiene_accept` | PASS | `accepted=True` (`deg 52→0`) |
+| `procedural_t2_approval_reject_safety_gate` | PASS | `fixture=t3_missing_arch_opening`, rejected preview left SHA unchanged (`rejections=1`), retry honestly blocked by non-bypassable `no_residual_slivers_regression:excessive new high-aspect sliver triangles in target region` |
+| `app_restart_persistence` | PASS | Reloaded 3 timeline checkpoints + Drake 771k/1.54M mesh + aligned protected box |
+| `originals_sha256_intact` | PASS | `drake_intact=True (42 files), chest_intact=True (21 files)` |
+| `opengl_zero_errors` | PASS | `gl_errors=[]` |
+| `zero_orphan_processes` | PASS | `orphans=[]` |
+
+- **Standalone Embedded Report**: `milestone4d_proof/milestone4d_report.html` (`4.53 MB`, 14 real application screenshots base64-embedded).

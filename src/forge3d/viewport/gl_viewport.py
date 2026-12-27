@@ -24,7 +24,7 @@ from forge3d.viewport.mesh_loader import LoadedModel, SubMeshData, load_model_fi
 
 logger = logging.getLogger(__name__)
 
-ShadingMode = Literal["solid", "clay", "material", "wireframe"]
+ShadingMode = Literal["solid", "clay", "material", "wireframe", "normals", "curvature"]
 LightingPreset = Literal[
     "neutral_studio",
     "sculpt_inspection",
@@ -32,7 +32,7 @@ LightingPreset = Literal[
     "high_contrast",
     "original_material",
 ]
-CompareMode = Literal["none", "ghost", "split"]
+CompareMode = Literal["none", "ghost", "split", "wipe"]
 
 LIGHTING_PRESET_IDS: dict[str, int] = {
     "neutral_studio": 0,
@@ -90,7 +90,7 @@ uniform vec3 u_cam_pos;
 uniform vec4 u_base_color;
 uniform float u_metallic;
 uniform float u_roughness;
-uniform int u_mode; // 0 = solid/clay, 1 = material preview, 2 = flat wireframe/ghost
+uniform int u_mode; // 0 = solid/clay, 1 = material preview, 2 = flat wireframe/ghost, 3 = normals, 4 = curvature
 uniform int u_lighting_preset; // 0=neutral_studio, 1=sculpt_inspection, 2=soft_studio, 3=high_contrast, 4=original_material
 uniform float u_exposure;
 
@@ -107,6 +107,26 @@ void main() {
     if (!gl_FrontFacing) {
         N = -N;
     }
+
+    if (u_mode == 3) {
+        // World-space normal diagnostic visualization
+        frag_color = vec4(N * 0.5 + 0.5, 1.0);
+        return;
+    }
+    if (u_mode == 4) {
+        // Screen-space surface curvature / faceting / cavity highlight
+        vec3 dnx = dFdx(N);
+        vec3 dny = dFdy(N);
+        float k = clamp((length(dnx) + length(dny)) * 2.6, 0.0, 1.0);
+        vec3 flat_col = vec3(0.18, 0.24, 0.31);
+        vec3 ridge_col = vec3(0.22, 0.68, 0.66);
+        vec3 peak_col = vec3(0.96, 0.62, 0.20);
+        vec3 col = (k < 0.45) ? mix(flat_col, ridge_col, k / 0.45) : mix(ridge_col, peak_col, (k - 0.45) / 0.55);
+        float rim = 0.25 + 0.75 * abs(N.z);
+        frag_color = vec4(clamp(col * (0.65 + 0.35 * rim), 0.0, 1.0), 1.0);
+        return;
+    }
+
     vec3 V = normalize(u_cam_pos - v_world_pos);
 
     bool is_clay = (u_mode == 0) || (u_lighting_preset == 1);
@@ -335,8 +355,23 @@ class _ViewportOverlayWidget(QWidget):
                 mid_x = self.width() // 2
                 painter.setPen(QPen(QColor(45, 156, 143, 220), 1.5))
                 painter.drawLine(mid_x, 0, mid_x, self.height())
-                self._draw_hud_pill(painter, 12, 12, "BEFORE (Checkpoint)")
-                self._draw_hud_pill(painter, mid_x + 12, 12, "AFTER (Current)")
+                self._draw_hud_pill(painter, 12, 12, vp._compare_before_label)
+                self._draw_hud_pill(painter, mid_x + 12, 12, vp._compare_after_label)
+            elif vp.compare_mode == "wipe" and vp._compare_model is not None:
+                wipe_x = max(12, min(self.width() - 12, int(round(self.width() * vp.compare_wipe_ratio))))
+                painter.setPen(QPen(QColor(53, 179, 164, 235), 2.0))
+                painter.drawLine(wipe_x, 0, wipe_x, self.height())
+                cy = self.height() // 2
+                painter.setBrush(QColor(22, 26, 32, 235))
+                painter.setPen(QPen(QColor(53, 179, 164, 240), 1.8))
+                painter.drawEllipse(wipe_x - 11, cy - 11, 22, 22)
+                painter.setPen(QColor(220, 230, 238))
+                painter.drawText(wipe_x - 7, cy + 4, "⇄")
+                self._draw_hud_pill(painter, 12, 12, vp._compare_before_label)
+                after_lbl = vp._compare_after_label
+                fm = painter.fontMetrics()
+                aw = fm.horizontalAdvance(after_lbl) + 18
+                self._draw_hud_pill(painter, max(12, self.width() - aw - 12), 12, after_lbl)
             else:
                 proj = "Ortho" if vp.camera.orthographic else "Persp"
                 mode_lbl = vp.shading_mode.title()
@@ -349,6 +384,15 @@ class _ViewportOverlayWidget(QWidget):
                 )
                 if vp._ref_label and vp._ref_opacity > 0.01:
                     self._draw_hud_pill(painter, 10, 36, f"Ref: {vp._ref_label} ({int(vp._ref_opacity * 100)}%)")
+                legend_parts: list[str] = []
+                if vp.show_target_overlay and vp._target_boxes:
+                    legend_parts.append(f"Target ({len(vp._target_boxes)})")
+                if vp.show_protected_overlay and vp._protected_boxes:
+                    legend_parts.append(f"Protected ({len(vp._protected_boxes)})")
+                if vp.show_defect_overlays and vp._defect_boxes:
+                    legend_parts.append(f"Defects ({len(vp._defect_boxes)})")
+                if legend_parts:
+                    self._draw_hud_pill(painter, 10, 62 if (vp._ref_label and vp._ref_opacity > 0.01) else 36, "Overlays: " + " · ".join(legend_parts))
 
             if vp._model and not vp._model.is_empty:
                 s = vp._model.stats
@@ -411,12 +455,21 @@ class GLViewportWidget(QOpenGLWidget):
         self.grid_below_asset: bool = True
         self.grid_opacity: float = 0.75
         self.compare_mode: CompareMode = "none"
+        self.compare_wipe_ratio: float = 0.5
+        self._compare_before_label: str = "BEFORE (Checkpoint)"
+        self._compare_after_label: str = "AFTER (Current)"
+        self.show_target_overlay: bool = True
+        self.show_protected_overlay: bool = True
+        self.show_defect_overlays: bool = True
 
         self._model: LoadedModel | None = None
         self._compare_model: LoadedModel | None = None
         self._model_dirty = False
         self._compare_dirty = False
         self._highlight_bounds: tuple[list[float], list[float]] | None = None
+        self._target_boxes: list[tuple[list[float], list[float]]] = []
+        self._protected_boxes: list[tuple[list[float], list[float]]] = []
+        self._defect_boxes: list[tuple[list[float], list[float]]] = []
         self._highlight_dirty = False
         self._highlight_vao: int = 0
         self._highlight_vbo: int = 0
@@ -574,6 +627,47 @@ class GLViewportWidget(QOpenGLWidget):
 
     def set_compare_mode(self, mode: CompareMode) -> None:
         self.compare_mode = mode
+        self.update()
+
+    def set_compare_wipe_ratio(self, ratio: float) -> None:
+        self.compare_wipe_ratio = max(0.05, min(0.95, float(ratio)))
+        self.update()
+
+    def set_compare_labels(self, before_label: str, after_label: str) -> None:
+        self._compare_before_label = before_label
+        self._compare_after_label = after_label
+        self.update()
+
+    def set_region_overlays(
+        self,
+        *,
+        target_boxes: list[tuple[list[float], list[float]]] | None = None,
+        protected_boxes: list[tuple[list[float], list[float]]] | None = None,
+        defect_boxes: list[tuple[list[float], list[float]]] | None = None,
+    ) -> None:
+        if target_boxes is not None:
+            self._target_boxes = list(target_boxes)
+        if protected_boxes is not None:
+            self._protected_boxes = list(protected_boxes)
+        if defect_boxes is not None:
+            self._defect_boxes = list(defect_boxes)
+        self._highlight_dirty = True
+        self.update()
+
+    def set_overlay_visibility(
+        self,
+        *,
+        show_target: bool | None = None,
+        show_protected: bool | None = None,
+        show_defects: bool | None = None,
+    ) -> None:
+        if show_target is not None:
+            self.show_target_overlay = bool(show_target)
+        if show_protected is not None:
+            self.show_protected_overlay = bool(show_protected)
+        if show_defects is not None:
+            self.show_defect_overlays = bool(show_defects)
+        self._highlight_dirty = True
         self.update()
 
     def set_shading_mode(self, mode: ShadingMode) -> None:
@@ -906,7 +1000,14 @@ class GLViewportWidget(QOpenGLWidget):
             self._mesh_prog.release()
             return
 
-        shader_mode = 0 if mode in ("solid", "clay") else 1
+        if mode == "normals":
+            shader_mode = 3
+        elif mode == "curvature":
+            shader_mode = 4
+        elif mode in ("solid", "clay"):
+            shader_mode = 0
+        else:
+            shader_mode = 1
         GL.glUniform1i(loc_mod, shader_mode)
 
         opaque: list[_GpuSubMesh] = []
@@ -969,9 +1070,21 @@ class GLViewportWidget(QOpenGLWidget):
                 GL.glDeleteVertexArrays(1, [self._highlight_vao])
                 self._highlight_vao = 0
             self._highlight_vertex_count = 0
+            chunks: list[np.ndarray] = []
             if self._highlight_bounds is not None:
                 bmin, bmax = self._highlight_bounds
-                arr = _build_bbox_lines(bmin, bmax, (0.98, 0.72, 0.18, 0.96))
+                chunks.append(_build_bbox_lines(bmin, bmax, (0.98, 0.72, 0.18, 0.96)))
+            if self.show_target_overlay:
+                for bmin, bmax in self._target_boxes:
+                    chunks.append(_build_bbox_lines(bmin, bmax, (0.21, 0.72, 0.65, 0.95)))
+            if self.show_protected_overlay:
+                for bmin, bmax in self._protected_boxes:
+                    chunks.append(_build_bbox_lines(bmin, bmax, (0.34, 0.56, 0.95, 0.92)))
+            if self.show_defect_overlays:
+                for bmin, bmax in self._defect_boxes:
+                    chunks.append(_build_bbox_lines(bmin, bmax, (0.92, 0.34, 0.28, 0.88)))
+            if chunks:
+                arr = np.ascontiguousarray(np.concatenate(chunks, axis=0), dtype=np.float32)
                 stride = 7 * 4
                 self._highlight_vao = int(GL.glGenVertexArrays(1))
                 self._highlight_vbo = int(GL.glGenBuffers(1))
@@ -1016,6 +1129,22 @@ class GLViewportWidget(QOpenGLWidget):
             self._draw_grid_and_axes(pw - half_w, ph)
             self._draw_gpu_model(self._gpu_model, mvp_r, self.shading_mode)
             GL.glDisable(GL.GL_SCISSOR_TEST)
+        elif self.compare_mode == "wipe" and self._gpu_compare is not None:
+            wipe_px = max(1, min(pw - 1, int(round(pw * self.compare_wipe_ratio))))
+            GL.glViewport(0, 0, pw, ph)
+            mvp = self._compute_mvp(pw, ph)
+            GL.glEnable(GL.GL_SCISSOR_TEST)
+
+            # Left slice: Before (checkpoint / original)
+            GL.glScissor(0, 0, wipe_px, ph)
+            self._draw_grid_and_axes(pw, ph)
+            self._draw_gpu_model(self._gpu_compare, mvp, self.shading_mode)
+
+            # Right slice: After (current / preview)
+            GL.glScissor(wipe_px, 0, pw - wipe_px, ph)
+            self._draw_grid_and_axes(pw, ph)
+            self._draw_gpu_model(self._gpu_model, mvp, self.shading_mode)
+            GL.glDisable(GL.GL_SCISSOR_TEST)
         else:
             GL.glViewport(0, 0, pw, ph)
             mvp = self._compute_mvp(pw, ph)
@@ -1042,6 +1171,15 @@ class GLViewportWidget(QOpenGLWidget):
         self._last_pos = event.position().toPoint()
         btn = event.button()
         mods = event.modifiers()
+        if (
+            btn == Qt.MouseButton.LeftButton
+            and self.compare_mode == "wipe"
+            and self._compare_model is not None
+            and abs(self._last_pos.x() - int(round(self.width() * self.compare_wipe_ratio))) <= 12
+        ):
+            self._drag_mode = "wipe"
+            self.setCursor(Qt.CursorShape.SplitHCursor)
+            return
         if btn == Qt.MouseButton.MiddleButton or btn == Qt.MouseButton.RightButton:
             self._drag_mode = "pan"
         elif btn == Qt.MouseButton.LeftButton and (mods & Qt.KeyboardModifier.ShiftModifier):
@@ -1052,9 +1190,20 @@ class GLViewportWidget(QOpenGLWidget):
             self._drag_mode = ""
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if not self._drag_mode:
-            return
         pos = event.position().toPoint()
+        if not self._drag_mode:
+            if (
+                self.compare_mode == "wipe"
+                and self._compare_model is not None
+                and abs(pos.x() - int(round(self.width() * self.compare_wipe_ratio))) <= 12
+            ):
+                self.setCursor(Qt.CursorShape.SplitHCursor)
+            else:
+                self.unsetCursor()
+            return
+        if self._drag_mode == "wipe":
+            self.set_compare_wipe_ratio(float(pos.x()) / max(1.0, float(self.width())))
+            return
         dx = float(pos.x() - self._last_pos.x())
         dy = float(pos.y() - self._last_pos.y())
         self._last_pos = pos
@@ -1066,6 +1215,7 @@ class GLViewportWidget(QOpenGLWidget):
 
     def mouseReleaseEvent(self, _event: QMouseEvent) -> None:
         self._drag_mode = ""
+        self.unsetCursor()
 
     def mouseDoubleClickEvent(self, _event: QMouseEvent) -> None:
         self.frame_model()

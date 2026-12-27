@@ -54,6 +54,22 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         bool(p.get("assign_clay_material", True)),
         p.get("location_offset"),
     ),
+    "get_collection_fingerprint": lambda p: geometry_ops.get_collection_fingerprint(
+        p.get("collection_name", "Forge3D_Refined"),
+    ),
+    "sync_refined_collection": lambda p: geometry_ops.sync_refined_collection(
+        p["path"],
+        p.get("collection_name", "Forge3D_Refined"),
+        bool(p.get("assign_clay_material", False)),
+        bool(p.get("preserve_transforms", True)),
+        bool(p.get("hide_generated", False)),
+    ),
+    "export_collection_glb": lambda p: geometry_ops.export_collection_glb(
+        p["path"],
+        p.get("collection_name", "Forge3D_Refined"),
+        bool(p.get("apply_modifiers", True)),
+        bool(p.get("export_normals", True)),
+    ),
     "create_asymmetric_test_asset": lambda p: asymmetric_test_asset.create_asymmetric_test_asset(),
     "render_orthographic_references": lambda p: asymmetric_test_asset.render_orthographic_references(
         p["output_dir"],

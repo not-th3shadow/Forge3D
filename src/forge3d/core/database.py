@@ -170,6 +170,40 @@ CREATE TABLE IF NOT EXISTS reconstruction_runs (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS refinement_timeline (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL DEFAULT '',
+    parent_id TEXT NOT NULL DEFAULT '',
+    label TEXT NOT NULL DEFAULT '',
+    is_original INTEGER NOT NULL DEFAULT 0,
+    mesh_path TEXT NOT NULL DEFAULT '',
+    blend_path TEXT NOT NULL DEFAULT '',
+    mesh_sha256 TEXT NOT NULL DEFAULT '',
+    operation_name TEXT NOT NULL DEFAULT '',
+    operation_summary TEXT NOT NULL DEFAULT '',
+    target_region TEXT NOT NULL DEFAULT '',
+    risk_tier TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL DEFAULT 'unchanged',
+    approval_source TEXT NOT NULL DEFAULT '',
+    metrics_before_json TEXT NOT NULL DEFAULT '{}',
+    metrics_after_json TEXT NOT NULL DEFAULT '{}',
+    evidence_image_path TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS refinement_rejections (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL DEFAULT '',
+    cluster_id TEXT NOT NULL DEFAULT '',
+    defect_class TEXT NOT NULL DEFAULT '',
+    operation_name TEXT NOT NULL DEFAULT '',
+    risk_tier TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL DEFAULT 'rejected',
+    reason TEXT NOT NULL DEFAULT '',
+    metrics_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_ops_created ON operations(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_chk_created ON checkpoints(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
@@ -179,6 +213,8 @@ CREATE INDEX IF NOT EXISTS idx_refrun_created ON refinement_runs(created_at DESC
 CREATE INDEX IF NOT EXISTS idx_refstep_run ON refinement_steps(run_id, step_index ASC);
 CREATE INDEX IF NOT EXISTS idx_refstep_created ON refinement_steps(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_recrrun_created ON reconstruction_runs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_reftl_created ON refinement_timeline(created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_refrej_created ON refinement_rejections(created_at DESC);
 """
 
 
@@ -645,6 +681,48 @@ class ProjectDatabase:
             )
             self._conn.commit()
 
+    # --- Phase 4D Interactive Refinement Timeline & Rejection History ---
+    def upsert_timeline_entry(self, record: dict) -> None:
+        created = str(record.get("created_at") or utc_now_iso())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO refinement_timeline (
+                    id, session_id, parent_id, label, is_original, mesh_path, blend_path,
+                    mesh_sha256, operation_name, operation_summary, target_region, risk_tier,
+                    outcome, approval_source, metrics_before_json, metrics_after_json,
+                    evidence_image_path, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    label=excluded.label,
+                    blend_path=excluded.blend_path,
+                    outcome=excluded.outcome,
+                    evidence_image_path=excluded.evidence_image_path,
+                    metrics_after_json=excluded.metrics_after_json
+                """,
+                (
+                    str(record["id"]),
+                    str(record.get("session_id", "")),
+                    str(record.get("parent_id", "")),
+                    str(record.get("label", "")),
+                    int(bool(record.get("is_original", False))),
+                    str(record.get("mesh_path", "")),
+                    str(record.get("blend_path", "")),
+                    str(record.get("mesh_sha256", "")),
+                    str(record.get("operation_name", "")),
+                    str(record.get("operation_summary", "")),
+                    str(record.get("target_region", "")),
+                    str(record.get("risk_tier", "")),
+                    str(record.get("outcome", "unchanged")),
+                    str(record.get("approval_source", "")),
+                    str(record.get("metrics_before_json", "{}")),
+                    str(record.get("metrics_after_json", "{}")),
+                    str(record.get("evidence_image_path", "")),
+                    created,
+                ),
+            )
+            self._conn.commit()
+
     def get_reconstruction_run(self, run_id: str) -> dict | None:
         with self._lock:
             row = self._conn.execute(
@@ -657,4 +735,63 @@ class ProjectDatabase:
             rows = self._conn.execute(
                 "SELECT * FROM reconstruction_runs ORDER BY created_at DESC LIMIT ?", (limit,)
             ).fetchall()
+        return [dict(r) for r in rows]
+    def get_timeline_entry(self, entry_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM refinement_timeline WHERE id = ?", (entry_id,)
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_timeline_entries(self, session_id: str | None = None, limit: int = 200) -> list[dict]:
+        with self._lock:
+            if session_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM refinement_timeline WHERE session_id = ? ORDER BY created_at ASC LIMIT ?",
+                    (session_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM refinement_timeline ORDER BY created_at ASC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_refinement_rejection(self, record: dict) -> None:
+        created = str(record.get("created_at") or utc_now_iso())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO refinement_rejections (
+                    id, session_id, cluster_id, defect_class, operation_name,
+                    risk_tier, outcome, reason, metrics_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(record["id"]),
+                    str(record.get("session_id", "")),
+                    str(record.get("cluster_id", "")),
+                    str(record.get("defect_class", "")),
+                    str(record.get("operation_name", "")),
+                    str(record.get("risk_tier", "")),
+                    str(record.get("outcome", "rejected")),
+                    str(record.get("reason", "")),
+                    str(record.get("metrics_json", "{}")),
+                    created,
+                ),
+            )
+            self._conn.commit()
+
+    def list_refinement_rejections(self, session_id: str | None = None, limit: int = 200) -> list[dict]:
+        with self._lock:
+            if session_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM refinement_rejections WHERE session_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (session_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM refinement_rejections ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
         return [dict(r) for r in rows]

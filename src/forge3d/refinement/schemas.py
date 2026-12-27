@@ -174,6 +174,25 @@ class TubeSliceTarget(BaseModel):
     half_thickness: float = 0.05
 
 
+class DefectCompletionRecord(BaseModel):
+    """Independent completion evaluation for ONE physical defect target on an asset."""
+
+    defect_id: str
+    defect_class: str = ""
+    primary_view: str = ""
+    anatomical_side: str = ""
+    bboxes_by_view: dict[str, list[float]] = Field(default_factory=dict)
+    orig_diff_px: float = 0.0
+    after_diff_px: float = 0.0
+    resolved_pct: float = 0.0
+    remaining_excess_ratio: float = 0.0
+    remaining_missing_ratio: float = 0.0
+    local_dt_p90_norm: float = 0.0
+    unrecovered_cavity_score: float = 0.0
+    resolved: bool = False
+    unmet_reasons: list[str] = Field(default_factory=list)
+
+
 class CompletionEvaluation(BaseModel):
     """Independent defect-resolution evaluation separating improvement from full repair."""
 
@@ -184,6 +203,15 @@ class CompletionEvaluation(BaseModel):
     remaining_excess_ratio_of_fg: float = 0.0
     remaining_missing_ratio_of_fg: float = 0.0
     new_unintended_faceting_edges: int = 0
+    new_bad_quality_triangles: int = 0
+    curvature_discontinuity_delta: int = 0
+    local_normal_variance_increase_deg: float = 0.0
+    unrecovered_cavity_score: float = 0.0
+    reference_fidelity_ok: bool = True
+    surface_quality_ok: bool = True
+    surface_quality_metrics: dict[str, Any] = Field(default_factory=dict)
+    per_defect_results: list[DefectCompletionRecord] = Field(default_factory=list)
+    unresolved_defect_count: int = 0
     multiview_consistent: bool = True
     protected_intact: bool = True
     mesh_integrity_ok: bool = True

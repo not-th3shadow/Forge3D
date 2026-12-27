@@ -50,13 +50,15 @@ class DeterministicVisualCandidate(BaseModel):
     candidate_id: str
     view_name: str
     corroborating_views: list[str] = Field(default_factory=list)
-    kind: Literal["missing_silhouette", "excess_silhouette", "filled_opening", "extra_opening", "asymmetry_loss"]
+    kind: Literal["missing_silhouette", "excess_silhouette", "contour_deviation", "filled_opening", "extra_opening", "asymmetry_loss"]
     bbox_2d_norm: list[float] | None = None
     area_ratio: float = 0.0
     thickness_norm: float = 0.0
     anatomical_side: str = ""
     alignment_confidence: float = 0.0
     asymmetry_corroborated: bool = False
+    paired_opposite_ratio: float = 0.0
+    shift_direction_2d: list[float] = Field(default_factory=list)
     clay_relief: dict[str, Any] = Field(default_factory=dict)
     reference_path: str = ""
     render_path: str = ""
@@ -183,17 +185,20 @@ def extract_deterministic_visual_candidates(
                 )
         for er in vr.excess_regions[:3]:
             if er.area_ratio >= 0.025 and (er.thickness_norm == 0.0 or er.thickness_norm >= 0.022):
+                is_shift = bool(getattr(er, "is_positional_or_curvature_shift", False))
                 raw.append(
                     DeterministicVisualCandidate(
                         candidate_id=f"cv{len(raw) + 1}",
                         view_name=vr.view,
                         corroborating_views=[vr.view],
-                        kind="excess_silhouette",
+                        kind="contour_deviation" if is_shift else "excess_silhouette",
                         bbox_2d_norm=list(er.bbox_norm),
                         area_ratio=er.area_ratio,
                         thickness_norm=er.thickness_norm,
                         anatomical_side=er.anatomical_side,
                         alignment_confidence=vr.alignment_confidence,
+                        paired_opposite_ratio=float(getattr(er, "paired_opposite_ratio", 0.0)),
+                        shift_direction_2d=list(getattr(er, "shift_direction_2d", [])),
                         clay_relief=_relief_for(vr.view, er.bbox_norm),
                         reference_path=vr.reference_path,
                         render_path=vr.render_path,
@@ -529,6 +534,13 @@ def fuse_hybrid_evidence(
                 else:
                     ver_status, ev_class = "probable", "measured_reference_discrepancy"
                     rationale = f"CV missing region retained; probes inconclusive (ref={ref_pr.structure_state}, clay={clay_pr.structure_state})."
+            elif cand.kind == "contour_deviation":
+                ver_status = "probable" if (strong_math or very_strong_math) else "uncertain"
+                ev_class = "measured_reference_discrepancy"
+                rationale = (
+                    f"Paired contour shift / curvature offset (Red missing + Blue excess opposite edges, "
+                    f"ratio={cand.paired_opposite_ratio:.2f}). Positional or bend discrepancy — do NOT trim."
+                )
             elif cand.kind == "excess_silhouette":
                 if ref_pr.structure_state == "absent" and clay_pr.structure_state == "present":
                     ver_status, ev_class = "confirmed", "semantically_supported_measured_discrepancy"
@@ -644,6 +656,11 @@ def fuse_hybrid_evidence(
         ]
         if cand.asymmetry_corroborated:
             ev_list.append("asymmetry_corroborated=True")
+        if cand.kind == "contour_deviation":
+            ev_list.append("paired_contour_shift=true")
+            ev_list.append(f"paired_opposite_ratio={cand.paired_opposite_ratio:.3f}")
+            if cand.shift_direction_2d:
+                ev_list.append(f"shift_direction_2d={cand.shift_direction_2d}")
         if cand.clay_relief.get("available"):
             ev_list.append(
                 f"clay_relief(nrm_edge={cand.clay_relief['normal_edge_density']}, depth_step={cand.clay_relief['depth_step_density']})"
@@ -672,11 +689,19 @@ def fuse_hybrid_evidence(
                 verification_status=ver_status,
                 evidence_provenance=prov,
                 recommended_correction=(
-                    "Restore missing/filled geometry matching the reference silhouette region."
-                    if cand.kind in ("missing_silhouette", "filled_opening")
-                    else "Remove excess/duplicated volume deviating from the reference silhouette."
+                    "Use localized contour shift / bend deformation toward the reference — NOT trimming or boolean carving."
+                    if cand.kind == "contour_deviation"
+                    else (
+                        "Restore missing/filled geometry matching the reference silhouette region."
+                        if cand.kind in ("missing_silhouette", "filled_opening")
+                        else "Remove excess/duplicated volume deviating from the reference silhouette."
+                    )
                 ),
-                suggested_blender_tool="boolean_diff" if cand.kind == "filled_opening" else ("sculpt_draw" if cand.kind == "missing_silhouette" else "sculpt_grab"),
+                suggested_blender_tool=(
+                    "deform_localized_region"
+                    if cand.kind == "contour_deviation"
+                    else ("boolean_diff" if cand.kind == "filled_opening" else ("sculpt_draw" if cand.kind == "missing_silhouette" else "sculpt_grab"))
+                ),
             )
         )
 

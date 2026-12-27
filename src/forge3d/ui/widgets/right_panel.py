@@ -26,7 +26,7 @@ from forge3d.core.models import MeshStats
 from forge3d.project.manager import ProjectManager
 from forge3d.ui.widgets.generation_panel import GenerationPanel
 from forge3d.ui.widgets.inspection_panel import InspectionPanel
-from forge3d.ui.widgets.refine_panel import RefinePanel
+from forge3d.ui.widgets.refine_panel import RefinePanel, RefineWorkspacePanel
 
 
 class RightPanel(QFrame):
@@ -43,21 +43,24 @@ class RightPanel(QFrame):
     def __init__(self, settings: AppSettings | None = None, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("panel")
-        self.setMinimumWidth(285)
+        self.setMinimumWidth(330)
         self._project: ProjectManager | None = None
         self.settings = settings or AppSettings()
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
         self.tabs = QTabWidget()
+        self.tabs.setStyleSheet("QTabBar::tab { padding: 5px 8px; font-size: 8.2pt; }")
         self.generation_panel = GenerationPanel(self.settings)
         self.inspection_panel = InspectionPanel()
+        self.refine_panel = RefineWorkspacePanel(self.settings)
+        self.run_refine_panel = RefinePanel()
         self.inspection_panel.inspect_blender_clicked.connect(self.inspect_blender_clicked.emit)
-        self.refine_panel = RefinePanel()
         self.tabs.addTab(self.generation_panel, "Generate")
         self.tabs.addTab(self._build_workflow_tab(), "Blender")
         self.tabs.addTab(self.inspection_panel, "Inspect")
         self.tabs.addTab(self.refine_panel, "Refine")
+        self.tabs.addTab(self.run_refine_panel, "Refine Run")
         self.tabs.addTab(self._build_assistant_tab(), "Agent")
         # Legacy attribute aliases for backwards compatibility
         self._stat_labels = self.inspection_panel._stat_labels
@@ -194,9 +197,9 @@ class RightPanel(QFrame):
         v.setSpacing(8)
 
         banner = QLabel(
-            "Autonomous AI Agent (Phases 3–4 Upcoming): Vision-language inspection and "
-            "autonomous refinement are not enabled in Phase 1. You can record project instructions "
-            "and geometry lock notes below — they are persisted safely with your project."
+            "Human-Supervised Refinement Studio is active in the 'Refine' tab. "
+            "Record artist lock notes and project instructions below — AI observations "
+            "remain strictly advisory and never authorize destructive edits."
         )
         banner.setObjectName("bannerUpcoming")
         banner.setWordWrap(True)
@@ -214,9 +217,10 @@ class RightPanel(QFrame):
         save_btn.clicked.connect(self._on_save_instructions)
         v.addWidget(save_btn)
 
-        send_disabled = QPushButton("Run Autonomous Refinement (Phase 4)")
-        send_disabled.setEnabled(False)
-        v.addWidget(send_disabled)
+        open_refine_btn = QPushButton("Open Refine Workspace →")
+        open_refine_btn.setObjectName("primaryBtn")
+        open_refine_btn.clicked.connect(lambda: self.tabs.setCurrentWidget(self.refine_panel))
+        v.addWidget(open_refine_btn)
         return w
 
     def set_project(self, project: ProjectManager | None) -> None:

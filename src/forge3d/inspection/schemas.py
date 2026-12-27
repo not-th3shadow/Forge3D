@@ -139,6 +139,9 @@ class DiscrepancyRegion(BaseModel):
     thickness_norm: float = 0.0
     anatomical_side: str = ""
     local_iou: float | None = None
+    paired_opposite_ratio: float = 0.0
+    is_positional_or_curvature_shift: bool = False
+    shift_direction_2d: list[float] = Field(default_factory=list)
 
 
 class ViewComparisonResult(BaseModel):

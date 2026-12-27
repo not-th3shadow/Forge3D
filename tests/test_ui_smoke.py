@@ -65,10 +65,10 @@ def test_main_window_smoke(qtbot, tmp_path: Path, monkeypatch) -> None:
     assert worker._cancel.is_set()
 
     # Milestone 4D Refine tab: governance buttons, proposal queue + step timeline wiring
-    fp = win.right_panel.refine_panel
+    fp = win.right_panel.run_refine_panel
     assert fp.mode_combo.count() == 4
     assert fp.mode_combo.itemData(0) == "suggest_only"
-    assert win._refine_worker is None
+    assert win._refine_run_worker is None
     fp.set_running(True)
     assert not fp.run_btn.isEnabled()
     assert fp.estop_btn.isEnabled()

@@ -252,6 +252,26 @@ def _propose_repair_for_cluster(
             target_bboxes_by_view=target_boxes,
         )
 
+    if dcls == "contour_deviation":
+        return RepairProposal(
+            cluster_id=cluster.cluster_id,
+            defect_class=dcls,
+            operation_name="deform_localized_region",
+            risk_tier=OPERATION_RISK_TIERS["deform_localized_region"],
+            params={
+                "mode": "contour_pull",
+                "paired_contour_shift": True,
+                "protected_bounds_blender": prot_boxes,
+            },
+            rationale=(
+                f"Positional/curvature shift detected in {cluster.primary_view or 'view'} "
+                "(paired Red=Missing + Blue=Excess edges). Proposes localized bend/deformation "
+                "toward reference — NOT trimming or boolean carving. Requires explicit human approval."
+            ),
+            requires_reference_alignment=True,
+            target_bboxes_by_view=target_boxes,
+        )
+
     return None
 
 

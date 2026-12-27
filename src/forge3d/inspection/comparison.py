@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import logging
 from pathlib import Path
 from typing import Any
@@ -22,10 +23,47 @@ from forge3d.inspection.schemas import (
 
 logger = logging.getLogger(__name__)
 
+# Canonical RGBA color semantics shared across ALL overlays, visual proofs, and proposal cards.
+# Red = MISSING geometry (present in reference, absent in model -> push/fill outward)
+# Blue = EXCESS geometry (present in model, absent in reference -> pull/carve inward)
+OVERLAY_OVERLAP_RGBA: tuple[int, int, int, int] = (175, 182, 190, 210)
+OVERLAY_MISSING_RGBA: tuple[int, int, int, int] = (235, 64, 52, 235)
+OVERLAY_EXCESS_RGBA: tuple[int, int, int, int] = (52, 132, 235, 235)
+OVERLAY_LEGEND_TEXT: str = "Ref Diff (Red=Missing, Blue=Excess)"
 
-def extract_foreground_mask(image_path: str | Path) -> np.ndarray:
-    """Extract clean boolean foreground mask from a reference or rendered image without modifying source."""
-    p = Path(image_path)
+
+def map_ref_bbox_to_render_bbox(
+    bbox_ref_norm: list[float],
+    reg: RegistrationTransform,
+    ref_shape: tuple[int, int],
+    ren_shape: tuple[int, int],
+) -> list[float]:
+    """Map a normalized [x0, y0, x1, y1] ROI from reference-image space into raw clay render space."""
+    if len(bbox_ref_norm) != 4:
+        return [0.0, 0.0, 1.0, 1.0]
+    rh, rw = max(1, int(ref_shape[0])), max(1, int(ref_shape[1]))
+    mh, mw = max(1, int(ren_shape[0])), max(1, int(ren_shape[1]))
+    sc = float(reg.scale) if abs(float(reg.scale)) > 1e-6 else 1.0
+    tx, ty = float(reg.tx), float(reg.ty)
+    x0 = (float(bbox_ref_norm[0]) * rw - tx) / (sc * mw)
+    y0 = (float(bbox_ref_norm[1]) * rh - ty) / (sc * mh)
+    x1 = (float(bbox_ref_norm[2]) * rw - tx) / (sc * mw)
+    y1 = (float(bbox_ref_norm[3]) * rh - ty) / (sc * mh)
+    lx0, lx1 = min(x0, x1), max(x0, x1)
+    ly0, ly1 = min(y0, y1), max(y0, y1)
+    return [
+        round(max(0.0, min(1.0, lx0)), 4),
+        round(max(0.0, min(1.0, ly0)), 4),
+        round(max(0.0, min(1.0, lx1)), 4),
+        round(max(0.0, min(1.0, ly1)), 4),
+    ]
+
+
+@lru_cache(maxsize=256)
+def _extract_foreground_mask_cached(path_str: str, mtime_ns: int, size_bytes: int) -> np.ndarray:
+    """Cached pure foreground mask extraction keyed by (path, mtime_ns, size_bytes)."""
+    _ = (mtime_ns, size_bytes)
+    p = Path(path_str)
     img = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
     if img is None:
         raise FileNotFoundError(f"Could not read image: {p}")
@@ -34,7 +72,9 @@ def extract_foreground_mask(image_path: str | Path) -> np.ndarray:
         alpha = img[:, :, 3]
         if int(np.min(alpha)) < 245 and int(np.max(alpha)) > 15:
             mask = (alpha > 20).astype(np.uint8)
-            return _clean_mask(mask)
+            out = _clean_mask(mask)
+            out.flags.writeable = False
+            return out
 
     if img.ndim == 2:
         bgr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
@@ -63,7 +103,16 @@ def extract_foreground_mask(image_path: str | Path) -> np.ndarray:
         # Fallback to Otsu threshold on grayscale luminance difference
         gray_d = np.clip(diff, 0, 255).astype(np.uint8)
         _, mask = cv2.threshold(gray_d, 0, 1, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    return _clean_mask(mask)
+    out = _clean_mask(mask)
+    out.flags.writeable = False
+    return out
+
+
+def extract_foreground_mask(image_path: str | Path) -> np.ndarray:
+    """Extract clean boolean foreground mask from a reference or rendered image without modifying source."""
+    p = Path(image_path).resolve()
+    st = p.stat()
+    return _extract_foreground_mask_cached(str(p), int(st.st_mtime_ns), int(st.st_size)).copy()
 
 
 def _clean_mask(mask: np.ndarray) -> np.ndarray:
@@ -104,8 +153,16 @@ def _iou(a: np.ndarray, b: np.ndarray) -> float:
 def _align_render_to_reference(
     ref_mask: np.ndarray,
     ren_mask: np.ndarray,
+    *,
+    known_aligned_camera: bool = False,
 ) -> tuple[np.ndarray, RegistrationTransform]:
-    """Align rendered silhouette mask isotropically onto reference canvas without warping reference."""
+    """Align rendered silhouette mask isotropically onto reference canvas without warping reference.
+
+    NOTE: Even for known orthographic cameras, reference and candidate scenes may have
+    slightly different bounding-box auto-normalization scales when a protrusion or bulge
+    changes the asset's AABB — so we ALWAYS run uniform isotropic scale+translation search.
+    """
+    _ = known_aligned_camera
     rh, rw = ref_mask.shape
     rb = _mask_bbox(ref_mask)
     mb = _mask_bbox(ren_mask)
@@ -318,6 +375,61 @@ def _tag_anatomical_side(bbox_norm: list[float], view: str, ref_bbox: tuple[int,
     return "_".join(parts) if parts else "center"
 
 
+def detect_paired_contour_shift(
+    ref_mask: np.ndarray,
+    aligned_ren: np.ndarray,
+    bbox_norm: list[float],
+    *,
+    primary_kind: str = "excess",
+    expand_norm: float = 0.05,
+) -> dict[str, Any]:
+    """Detect whether a silhouette discrepancy is paired with opposite-side error (bend/shift vs pure excess).
+
+    For example, a tail drooping downward produces ventral Blue (excess) paired with dorsal Red (missing).
+    Trimming such a region would thin the geometry instead of shifting/bending it back to the reference.
+    """
+    h, w = ref_mask.shape[:2]
+    if len(bbox_norm) != 4 or h < 4 or w < 4:
+        return {"is_paired_shift": False, "paired_opposite_ratio": 0.0, "shift_direction_2d": []}
+
+    x0 = max(0, int(np.floor((float(bbox_norm[0]) - expand_norm) * w)))
+    y0 = max(0, int(np.floor((float(bbox_norm[1]) - expand_norm) * h)))
+    x1 = min(w, int(np.ceil((float(bbox_norm[2]) + expand_norm) * w)))
+    y1 = min(h, int(np.ceil((float(bbox_norm[3]) + expand_norm) * h)))
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return {"is_paired_shift": False, "paired_opposite_ratio": 0.0, "shift_direction_2d": []}
+
+    m_roi = ref_mask[y0:y1, x0:x1] & (~aligned_ren[y0:y1, x0:x1])
+    e_roi = aligned_ren[y0:y1, x0:x1] & (~ref_mask[y0:y1, x0:x1])
+    m_px = int(np.sum(m_roi))
+    e_px = int(np.sum(e_roi))
+    if m_px < 20 or e_px < 20:
+        return {"is_paired_shift": False, "paired_opposite_ratio": 0.0, "shift_direction_2d": []}
+
+    primary_px = e_px if primary_kind == "excess" else m_px
+    opposite_px = m_px if primary_kind == "excess" else e_px
+    paired_ratio = float(opposite_px) / float(max(1, primary_px))
+
+    my, mx = np.where(m_roi)
+    ey, ex = np.where(e_roi)
+    dx = float(mx.mean()) - float(ex.mean())
+    dy = float(my.mean()) - float(ey.mean())
+    diag = max(1.0, float(np.hypot(x1 - x0, y1 - y0)))
+    shift_dist_norm = float(np.hypot(dx, dy)) / diag
+    mag = max(1e-6, float(np.hypot(dx, dy)))
+    dir_2d = [round(dx / mag, 4), round(dy / mag, 4)]
+
+    is_shift = (paired_ratio >= 0.22) and (shift_dist_norm >= 0.08)
+    return {
+        "is_paired_shift": bool(is_shift),
+        "paired_opposite_ratio": round(paired_ratio, 4),
+        "shift_dist_norm": round(shift_dist_norm, 4),
+        "missing_px": m_px,
+        "excess_px": e_px,
+        "shift_direction_2d": dir_2d if is_shift else [],
+    }
+
+
 def _extract_discrepancy_regions(
     diff_mask: np.ndarray,
     ref_area: int,
@@ -362,6 +474,14 @@ def _extract_discrepancy_regions(
         local_iou: float | None = None
         if ref_mask is not None and aligned_ren is not None:
             local_iou = round(_iou(ref_mask[y : y + bh, x : x + bw], aligned_ren[y : y + bh, x : x + bw]), 3)
+        paired_info: dict[str, Any] = {}
+        if ref_mask is not None and aligned_ren is not None and kind in ("missing", "excess"):
+            paired_info = detect_paired_contour_shift(
+                ref_mask,
+                aligned_ren,
+                bbox_norm,
+                primary_kind=kind,
+            )
         regions.append(
             DiscrepancyRegion(
                 kind=kind,  # type: ignore[arg-type]
@@ -371,6 +491,9 @@ def _extract_discrepancy_regions(
                 thickness_norm=round((2.0 * peak_radius) / obj_diag, 4),
                 anatomical_side=_tag_anatomical_side(bbox_norm, view, ref_bbox, w, h),
                 local_iou=local_iou,
+                paired_opposite_ratio=float(paired_info.get("paired_opposite_ratio", 0.0)),
+                is_positional_or_curvature_shift=bool(paired_info.get("is_paired_shift", False)),
+                shift_direction_2d=list(paired_info.get("shift_direction_2d", [])),
             )
         )
     regions.sort(key=lambda r: r.area_ratio, reverse=True)
@@ -524,9 +647,9 @@ def _render_overlay_png(ref_mask: np.ndarray, aligned_ren_mask: np.ndarray, out_
     missing = ref_mask & (~aligned_ren_mask)
     excess = aligned_ren_mask & (~ref_mask)
 
-    rgba[overlap] = (175, 182, 190, 210)  # Neutral overlap
-    rgba[missing] = (235, 64, 52, 235)    # Red: potentially missing geometry
-    rgba[excess] = (52, 132, 235, 235)    # Blue: potentially excessive geometry
+    rgba[overlap] = OVERLAY_OVERLAP_RGBA  # Neutral gray overlap
+    rgba[missing] = OVERLAY_MISSING_RGBA  # Red: missing geometry (in reference, absent in model)
+    rgba[excess] = OVERLAY_EXCESS_RGBA    # Blue: excess geometry (in model, absent in reference)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     # OpenCV expects BGRA
@@ -540,6 +663,8 @@ def compare_view_silhouette(
     render_path: str | Path,
     silhouette_path: str | Path | None = None,
     overlay_output_path: str | Path | None = None,
+    *,
+    known_aligned_camera: bool = False,
 ) -> ViewComparisonResult:
     """Compare one canonical reference image against its matching rendered orthographic view."""
     ref_p = Path(reference_path)
@@ -548,7 +673,7 @@ def compare_view_silhouette(
 
     ref_mask = extract_foreground_mask(ref_p)
     ren_mask = extract_foreground_mask(sil_p if sil_p.exists() else ren_p)
-    aligned_ren, reg = _align_render_to_reference(ref_mask, ren_mask)
+    aligned_ren, reg = _align_render_to_reference(ref_mask, ren_mask, known_aligned_camera=known_aligned_camera)
 
     inter = int(np.sum(ref_mask & aligned_ren))
     union = int(np.sum(ref_mask | aligned_ren))
@@ -798,6 +923,8 @@ def compare_references_to_renders(
     reference_paths: dict[str, Path],
     rendered_files: dict[str, dict[str, str]],
     overlay_dir: str | Path,
+    *,
+    known_aligned_camera: bool = False,
 ) -> ReferenceComparisonSummary:
     """Run quantitative silhouette & asymmetry comparisons across all matching canonical views."""
     out_dir = Path(overlay_dir)
@@ -823,6 +950,7 @@ def compare_references_to_renders(
                 render_path=clay_p,
                 silhouette_path=sil_p,
                 overlay_output_path=overlay_p,
+                known_aligned_camera=known_aligned_camera,
             )
             results.append(res)
         except Exception as exc:
@@ -952,6 +1080,45 @@ def comparison_to_findings(summary: ReferenceComparisonSummary) -> list[Inspecti
         for er in vr.excess_regions[:3]:
             if er.area_ratio >= 0.025 and (er.thickness_norm == 0.0 or er.thickness_norm >= 0.022):
                 side_lbl = f" ({er.anatomical_side.replace('_', ' ')})" if er.anatomical_side else ""
+                if er.is_positional_or_curvature_shift:
+                    ev = [
+                        f"area_ratio={er.area_ratio:.4f}",
+                        f"thickness_norm={er.thickness_norm:.4f}",
+                        f"side={er.anatomical_side}",
+                        f"bbox_norm={er.bbox_norm}",
+                        "paired_contour_shift=true",
+                        f"paired_opposite_ratio={er.paired_opposite_ratio:.3f}",
+                        f"shift_direction_2d={er.shift_direction_2d}",
+                    ]
+                    findings.append(
+                        InspectionFinding(
+                            category="contour_deviation",
+                            region_label=f"{vr.view.title()} View{side_lbl}",
+                            description=(
+                                f"Paired contour shift / curvature offset in '{vr.view}' view{side_lbl} "
+                                f"(Blue excess + Red missing opposite edge, ratio={er.paired_opposite_ratio:.2f}, "
+                                f"{er.area_ratio * 100:.1f}% of reference area). "
+                                "Likely positional or bend discrepancy — do NOT trim as pure excess volume."
+                            ),
+                            severity=FindingSeverity.MEDIUM if er.area_ratio < 0.08 else FindingSeverity.HIGH,
+                            confidence=round(min(0.95, vr.alignment_confidence * 0.88), 3),
+                            source_type=FindingSourceType.QUANTITATIVE_REFERENCE,
+                            detection_method="paired_contour_shift_cv",
+                            supporting_evidence=ev,
+                            relevant_reference_image=vr.reference_path,
+                            relevant_rendered_view=vr.render_path,
+                            overlay_image=vr.overlay_path,
+                            view_name=vr.view,
+                            bbox_2d_norm=er.bbox_norm,
+                            evidence_provenance=["channel:deterministic_visual_cv", "paired_contour_shift_cv"],
+                            recommended_correction=(
+                                "Inspect paired Red (missing) and Blue (excess) edges. "
+                                "Use localized bend/deformation rather than trimming or boolean carving."
+                            ),
+                            suggested_blender_tool="deform_localized_region",
+                        )
+                    )
+                    continue
                 findings.append(
                     InspectionFinding(
                         category="excess_silhouette",

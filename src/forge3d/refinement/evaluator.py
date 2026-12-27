@@ -986,6 +986,7 @@ def evaluate_repair_candidate(
             after_mesh_path=after_mesh_path,
             target_bboxes_by_view=target_bboxes_by_view,
             corroborating_views=list(cluster.corroborating_views or []),
+            after_renders=after_renders,
             protected_intact=prot_ok,
             mesh_integrity_ok=(topo_ok and inv_ok and si_ok and all_passed),
         )
@@ -993,6 +994,7 @@ def evaluate_repair_candidate(
         deform_metrics["remaining_target_discrepancy_ratio"] = completion_eval.remaining_target_discrepancy_ratio
         deform_metrics["local_contour_err_after_norm"] = completion_eval.local_contour_err_after_norm
         deform_metrics["new_faceting_edges"] = completion_eval.new_unintended_faceting_edges
+        deform_metrics["surface_quality_diagnostics"] = dict(completion_eval.surface_quality_metrics)
 
     if not all_passed:
         outcome = RepairOutcome.REJECTED

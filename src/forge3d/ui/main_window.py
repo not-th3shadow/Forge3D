@@ -60,6 +60,17 @@ from forge3d.models.manager import ModelManagerService
 from forge3d.project.exporter import resolve_safe_export_path
 from forge3d.project.manager import ProjectManager
 from forge3d.project.recovery import apply_project_recovery, scan_project_for_recovery
+from forge3d.refinement.blender_sync import RefinedBlenderSyncManager
+from forge3d.refinement.schemas import ApprovalMode
+from forge3d.refinement.session import (
+    InteractiveRefinementSession,
+    InteractiveSessionConfig,
+    ProposalViewItem,
+    RepairPreviewResult,
+    SessionProgressSnapshot,
+)
+from forge3d.refinement.session_worker import RefinementSessionWorker
+from forge3d.refinement.worker_pool import ManagedRenderWorker
 from forge3d.ui.async_tasks import BackgroundTaskWorker
 from forge3d.ui.refinement_worker import RefinementWorker
 from forge3d.ui.sculpt_worker import SculptAgentWorker
@@ -69,6 +80,11 @@ from forge3d.ui.pages.diagnostics_page import DiagnosticsPage
 from forge3d.ui.pages.model_manager_page import ModelManagerPage
 from forge3d.ui.pages.queue_page import QueuePage
 from forge3d.ui.pages.settings_page import SettingsPage
+from forge3d.ui.widgets.approval_dialog import (
+    ProtectedRegionDialog,
+    RepairApprovalDialog,
+    SyncConflictDialog,
+)
 from forge3d.ui.widgets.bottom_panel import BottomPanel
 from forge3d.ui.widgets.control_bar import ControlBar
 from forge3d.ui.widgets.left_panel import LeftPanel
@@ -82,6 +98,20 @@ from forge3d.vision.backends.transformers_backend import TransformersVisionBacke
 from forge3d.vision.inspector import VisionInspector
 
 logger = logging.getLogger(__name__)
+
+
+def _blender_aabb_to_gltf(bmin: list[float], bmax: list[float]) -> tuple[list[float], list[float]]:
+    """Convert Blender Z-up AABB to glTF Y-up AABB for viewport overlay rendering."""
+    x0, y0, z0 = float(bmin[0]), float(bmin[1]), float(bmin[2])
+    x1, y1, z1 = float(bmax[0]), float(bmax[1]), float(bmax[2])
+    return [min(x0, x1), min(z0, z1), min(-y1, -y0)], [max(x0, x1), max(z0, z1), max(-y1, -y0)]
+
+
+def _gltf_aabb_to_blender(bmin: list[float], bmax: list[float]) -> tuple[list[float], list[float]]:
+    """Convert glTF Y-up AABB from viewport/finding into Blender Z-up AABB."""
+    x0, y0, z0 = float(bmin[0]), float(bmin[1]), float(bmin[2])
+    x1, y1, z1 = float(bmax[0]), float(bmax[1]), float(bmax[2])
+    return [min(x0, x1), min(-z1, -z0), min(y0, y1)], [max(x0, x1), max(-z1, -z0), max(y0, y1)]
 
 
 class _QtLogRelay(QObject):
@@ -178,9 +208,11 @@ class MainWindow(QMainWindow):
         self._gen_worker: GenerationJobWorker | None = None
         self._insp_worker: InspectionJobWorker | None = None
         self._sculpt_worker: SculptAgentWorker | None = None
-        self._refine_worker: RefinementWorker | None = None
+        self._refine_worker: RefinementSessionWorker | None = None
+        self._refine_run_worker: RefinementWorker | None = None
         self._bg_tasks: list[BackgroundTaskWorker] = []
         self.auto_apply_recovery: bool = False
+        self._expand_saved_sizes: tuple[list[int], list[int]] | None = None
 
         self.setWindowTitle(f"{__app_name__} v{__version__} — Local 3D Asset Studio")
         self.resize(1480, 900)
@@ -191,6 +223,20 @@ class MainWindow(QMainWindow):
             installs = detect_blender_installations()
             if installs:
                 self.settings.blender_executable = installs[0].executable
+
+        # Milestone 4D resource-managed render worker, interactive refine session & Blender sync
+        self.render_worker = ManagedRenderWorker(
+            blender_executable=self.settings.blender_executable,
+            max_rss_mb=float(self.settings.render_worker_max_rss_mb),
+            max_jobs=int(self.settings.render_worker_max_jobs),
+            idle_timeout_s=float(self.settings.render_worker_idle_timeout_s),
+        )
+        self.refine_session = InteractiveRefinementSession(
+            blender_executable=self.settings.blender_executable,
+            render_worker=self.render_worker,
+            approval_mode=ApprovalMode(self.settings.refinement_default_approval_mode),
+        )
+        self.blender_sync = RefinedBlenderSyncManager()
 
         # GUI responsiveness watchdog (detects >= 2.0s stalls & dumps thread stacks)
         self.watchdog = GuiResponsivenessWatchdog(interval_ms=100, freeze_threshold_s=2.0, parent=self)
@@ -244,6 +290,12 @@ class MainWindow(QMainWindow):
         self._add_action(view_m, "Toggle Left Panel", lambda: self.left_panel.setVisible(not self.left_panel.isVisible()))
         self._add_action(view_m, "Toggle Right Panel", lambda: self.right_panel.setVisible(not self.right_panel.isVisible()))
         self._add_action(view_m, "Toggle Bottom Panel", lambda: self.bottom_panel.setVisible(not self.bottom_panel.isVisible()))
+        self._add_action(
+            view_m,
+            "Expand Viewport (Distraction-Free)",
+            lambda: self.viewport_panel.expand_btn.setChecked(not self.viewport_panel.expand_btn.isChecked()),
+            "F11",
+        )
         view_m.addSeparator()
         self._add_action(view_m, "Reset Layout", self.reset_layout)
 
@@ -293,6 +345,7 @@ class MainWindow(QMainWindow):
         self._nav_buttons: dict[str, QPushButton] = {}
         nav_items = [
             ("workspace", "Workspace"),
+            ("refine", "Refine Studio"),
             ("library", "Asset Library"),
             ("queue", "Generation Queue"),
             ("models", "Model Manager"),
@@ -309,7 +362,7 @@ class MainWindow(QMainWindow):
             self._nav_buttons[key] = b
             nav_l.addWidget(b)
         nav_l.addStretch(1)
-        ver_lbl = QLabel(f"  Phase 3  •  v{__version__}")
+        ver_lbl = QLabel(f"  Phase 4D  •  v{__version__}")
         ver_lbl.setObjectName("muted")
         ver_lbl.setStyleSheet("padding: 6px 10px;")
         nav_l.addWidget(ver_lbl)
@@ -335,7 +388,7 @@ class MainWindow(QMainWindow):
         self.h_splitter.addWidget(self.left_panel)
         self.h_splitter.addWidget(self.viewport_panel)
         self.h_splitter.addWidget(self.right_panel)
-        self.h_splitter.setSizes([280, 760, 360])
+        self.h_splitter.setSizes([240, 720, 360])
         self.h_splitter.setStretchFactor(0, 0)
         self.h_splitter.setStretchFactor(1, 1)
         self.h_splitter.setStretchFactor(2, 0)
@@ -402,6 +455,8 @@ class MainWindow(QMainWindow):
 
         self.viewport_panel.import_model_clicked.connect(self.import_model_dialog)
         self.viewport_panel.studio_preview_requested.connect(self.open_blender_studio_preview)
+        self.viewport_panel.toggle_original_requested.connect(self._on_toggle_original_view)
+        self.viewport_panel.expand_viewport_toggled.connect(self._on_expand_viewport)
         self.viewport_panel.viewport.model_loaded.connect(self.right_panel.update_mesh_stats)
 
         rp = self.right_panel
@@ -417,7 +472,7 @@ class MainWindow(QMainWindow):
         ip.cancel_inspection_requested.connect(self.cancel_inspection)
         ip.sculpt_agent_requested.connect(self.start_sculpt_agent)
         ip.regional_inspection_requested.connect(self.open_regional_inspection_dialog)
-        fp = rp.refine_panel
+        fp = rp.run_refine_panel
         fp.refine_requested.connect(self.start_refinement)
         fp.pause_requested.connect(self._refine_pause)
         fp.resume_requested.connect(self._refine_resume)
@@ -426,10 +481,37 @@ class MainWindow(QMainWindow):
         fp.restore_checkpoint_requested.connect(self.restore_refinement_checkpoint)
         ip.focus_finding_requested.connect(self._on_focus_finding)
 
+        rf = rp.refine_panel
+        rf.inspect_requested.connect(self.start_refine_inspect)
+        rf.approval_mode_changed.connect(self._on_refine_approval_mode_changed)
+        rf.proposal_selected.connect(self._on_refine_proposal_selected)
+        rf.preview_requested.connect(self.request_refine_preview)
+        rf.accept_preview_requested.connect(self.accept_refine_preview)
+        rf.reject_preview_requested.connect(self.reject_refine_preview)
+        rf.retry_preview_requested.connect(self.retry_refine_preview)
+        rf.compare_preview_mode_requested.connect(self._on_compare_preview_mode)
+        rf.dismiss_finding_requested.connect(lambda ck: self._on_mark_refine_status(ck, "dismissed"))
+        rf.mark_intentional_requested.connect(lambda ck: self._on_mark_refine_status(ck, "intentional"))
+        rf.protect_region_requested.connect(self.open_protected_regions_dialog)
+        rf.run_session_requested.connect(self.start_refine_session)
+        rf.pause_session_requested.connect(self.pause_job)
+        rf.resume_session_requested.connect(self.resume_job)
+        rf.stop_session_requested.connect(self.stop_job)
+        rf.recycle_worker_requested.connect(self.recycle_render_worker_now)
+        rf.open_live_blender_requested.connect(self.open_refined_in_live_blender)
+        rf.sync_blender_requested.connect(self.sync_refined_to_blender)
+        rf.switch_blender_mode_requested.connect(self.switch_blender_mode)
+        rf.pull_blender_edits_requested.connect(self.pull_blender_refined_edits)
+
         bp = self.bottom_panel
         bp.restore_checkpoint_requested.connect(self.restore_checkpoint)
         bp.compare_checkpoint_requested.connect(lambda chk: self.viewport_panel.set_compare_checkpoint(chk.preview_glb_path))
         bp.open_chk_live_requested.connect(self.open_checkpoint_in_live_blender)
+        rt = bp.refine_timeline
+        rt.restore_entry_requested.connect(self.restore_refine_checkpoint)
+        rt.return_original_requested.connect(self.return_refine_to_original)
+        rt.compare_entries_requested.connect(self.compare_refine_checkpoints)
+        rt.save_version_requested.connect(self.save_refine_version_copy)
 
         self.library_page.load_in_viewport_requested.connect(self._preview_and_go_workspace)
         self.library_page.import_copy_requested.connect(self._import_copy_from_library)
@@ -445,6 +527,12 @@ class MainWindow(QMainWindow):
         self.diagnostics_page.blender_selftest_requested.connect(self.run_blender_selftest)
 
     def navigate_to(self, key: str) -> None:
+        if key == "refine":
+            self.stack.setCurrentIndex(self.page_indices["workspace"])
+            self.right_panel.tabs.setCurrentWidget(self.right_panel.refine_panel)
+            self.bottom_panel.tabs.setCurrentWidget(self.bottom_panel.refine_timeline)
+            self._nav_buttons["refine"].setChecked(True)
+            return
         if key not in self.page_indices:
             return
         self.stack.setCurrentIndex(self.page_indices[key])
@@ -597,9 +685,399 @@ class MainWindow(QMainWindow):
         if proj.metadata.active_model_rel_path:
             active_path = proj.root_dir / proj.metadata.active_model_rel_path
             if active_path.exists() and active_path.suffix.lower() in {".glb", ".gltf", ".obj", ".stl"}:
-                self._load_viewport_async(active_path, frame_camera=True)
+                self._init_refine_session_for(active_path)
+                target_load = self.refine_session.active_mesh_path or active_path
+                self._load_viewport_async(target_load, frame_camera=True)
         self.navigate_to("workspace")
         self.statusBar().showMessage(f"Active project: {proj.root_dir}", 4000)
+
+    def _init_refine_session_for(self, mesh_path: Path) -> None:
+        if self.project is None:
+            return
+        try:
+            self.refine_session.blender_executable = self.settings.blender_executable
+            self.render_worker.configure(blender_executable=self.settings.blender_executable)
+            self.refine_session.initialize_for_mesh(self.project, mesh_path)
+            self._refresh_refine_ui()
+        except Exception as exc:
+            logger.warning("Could not initialize refine session for %s: %s", mesh_path, exc)
+
+    def _refresh_refine_ui(self) -> None:
+        rf = self.right_panel.refine_panel
+        rf.set_approval_mode(self.refine_session.approval_mode)
+        rf.set_proposals(self.refine_session.proposals)
+        rf.set_preview(self.refine_session.active_preview)
+        rf.update_worker_telemetry(self.render_worker.telemetry())
+        is_orig = bool(
+            self.refine_session.active_mesh_path
+            and self.refine_session.original_mesh_path
+            and self.refine_session.active_mesh_path.resolve() == self.refine_session.original_mesh_path.resolve()
+        )
+        if self.refine_session.active_preview is not None:
+            rf.set_asset_badge("Preview (Isolated)", "#D29922")
+        elif is_orig:
+            rf.set_asset_badge("Original (Baseline)", "#5DA9E9")
+        elif self.refine_session.active_mesh_path is not None:
+            rf.set_asset_badge("Refined Checkpoint", "#34A87E")
+        else:
+            rf.set_asset_badge("No Asset", "#8A94A0")
+        self.bottom_panel.refine_timeline.set_timeline(
+            self.refine_session.timeline,
+            active_id=self.refine_session.active_checkpoint_id,
+            rejections=self.refine_session.rejections,
+        )
+        prot_boxes = [
+            _blender_aabb_to_gltf(r.bounds_3d_blender[0], r.bounds_3d_blender[1])
+            for r in self.refine_session.protected_regions
+            if len(r.bounds_3d_blender) == 2
+        ]
+        defect_boxes = [
+            (p.bounds_3d_gltf[0], p.bounds_3d_gltf[1])
+            for p in self.refine_session.proposals
+            if p.bounds_3d_gltf and len(p.bounds_3d_gltf) == 2 and p.user_status == "open"
+        ]
+        self.viewport_panel.viewport.set_region_overlays(
+            protected_boxes=prot_boxes,
+            defect_boxes=defect_boxes,
+        )
+
+    # --- Milestone 4D Interactive Refine Workspace Handlers ---
+    def _on_expand_viewport(self, expanded: bool) -> None:
+        if expanded:
+            self._expand_saved_sizes = (self.h_splitter.sizes(), self.v_splitter.sizes())
+            self.left_panel.setVisible(False)
+            self.right_panel.setVisible(False)
+            self.bottom_panel.setVisible(False)
+            self.viewport_panel.expand_btn.setText("Restore")
+        else:
+            self.left_panel.setVisible(True)
+            self.right_panel.setVisible(True)
+            self.bottom_panel.setVisible(True)
+            if self._expand_saved_sizes is not None:
+                self.h_splitter.setSizes(self._expand_saved_sizes[0])
+                self.v_splitter.setSizes(self._expand_saved_sizes[1])
+            self.viewport_panel.expand_btn.setText("Expand")
+
+    def _on_toggle_original_view(self, show_original: bool) -> None:
+        if show_original and self.refine_session.original_mesh_path and self.refine_session.original_mesh_path.exists():
+            self._load_viewport_async(self.refine_session.original_mesh_path, frame_camera=False)
+            self.right_panel.refine_panel.set_asset_badge("Viewing Original", "#5DA9E9")
+        elif self.refine_session.active_mesh_path and self.refine_session.active_mesh_path.exists():
+            self._load_viewport_async(self.refine_session.active_mesh_path, frame_camera=False)
+            self._refresh_refine_ui()
+
+    def start_refine_inspect(self, skip_renders: bool = False) -> None:
+        if self.project is None:
+            QMessageBox.information(self, "No Project Open", "Create or open a project first.")
+            return
+        mesh = self.refine_session.active_mesh_path or self._current_active_mesh_path()
+        if mesh is None:
+            QMessageBox.information(self, "No Model Loaded", "Load or import a 3D model first.")
+            return
+        if self.refine_session.active_mesh_path is None:
+            self._init_refine_session_for(mesh)
+        if self._refine_worker and self._refine_worker.isRunning():
+            QMessageBox.information(self, "Refine Busy", "A refinement task is already running.")
+            return
+        self.right_panel.refine_panel.set_running(True)
+        self._refine_worker = RefinementSessionWorker(
+            self.refine_session,
+            "inspect",
+            skip_renders=skip_renders,
+            parent=self,
+        )
+        self._refine_worker.progress_updated.connect(self.right_panel.refine_panel.update_progress)
+        self._refine_worker.proposals_ready.connect(self._on_refine_proposals_ready)
+        self._refine_worker.state_changed.connect(self.control_bar.set_job_state)
+        self._refine_worker.error_occurred.connect(lambda m: self._show_error("Refine Inspection Failed", RuntimeError(m)))
+        self._refine_worker.session_finished.connect(lambda _r: self.right_panel.refine_panel.set_running(False))
+        self._refine_worker.start()
+
+    def _on_refine_proposals_ready(self, _items: list) -> None:
+        self._refresh_refine_ui()
+        self.statusBar().showMessage(
+            f"Refine inspection complete: {len(self.refine_session.proposals)} finding(s).",
+            5000,
+        )
+
+    def _on_refine_approval_mode_changed(self, mode: ApprovalMode) -> None:
+        try:
+            self.refine_session.set_approval_mode(mode)
+            self._refresh_refine_ui()
+            self.statusBar().showMessage(f"Approval mode set to: {mode.value}", 4000)
+        except Exception as exc:
+            self._show_error("Approval Mode Blocked", exc)
+
+    def _on_refine_proposal_selected(self, item: ProposalViewItem) -> None:
+        if item.bounds_3d_gltf and len(item.bounds_3d_gltf) == 2:
+            self.viewport_panel.viewport.set_region_overlays(
+                target_boxes=[(item.bounds_3d_gltf[0], item.bounds_3d_gltf[1])]
+            )
+            self.viewport_panel.viewport.focus_bounds(item.bounds_3d_gltf[0], item.bounds_3d_gltf[1])
+        else:
+            self.viewport_panel.viewport.set_region_overlays(target_boxes=[])
+
+    def _on_mark_refine_status(self, cluster_key: str, status: str) -> None:
+        self.refine_session.mark_finding_status(cluster_key, status)  # type: ignore[arg-type]
+        self._refresh_refine_ui()
+
+    def open_protected_regions_dialog(self, item: ProposalViewItem | None = None) -> None:
+        default_bounds = None
+        default_lbl = "Protected Area"
+        if item is not None:
+            default_lbl = f"Protect {item.region_label}"
+            if item.bounds_3d_gltf and len(item.bounds_3d_gltf) == 2:
+                default_bounds = _gltf_aabb_to_blender(item.bounds_3d_gltf[0], item.bounds_3d_gltf[1])
+        dlg = ProtectedRegionDialog(
+            self.refine_session.protected_regions,
+            default_bounds=default_bounds,
+            default_label=default_lbl,
+            parent=self,
+        )
+        if dlg.exec():
+            self.refine_session.protected_regions = dlg.regions
+            self.refine_session._save_workspace_state()
+            self._refresh_refine_ui()
+
+    def request_refine_preview(self, proposal_id: str) -> None:
+        item = next((p for p in self.refine_session.proposals if p.proposal_id == proposal_id), None)
+        if item is None:
+            return
+        if item.is_ai_only:
+            QMessageBox.information(self, "Advisory Only", "AI-only observations cannot authorize geometry edits.")
+            return
+        if item.stale:
+            QMessageBox.warning(self, "Stale Proposal", "The mesh changed since inspection. Click Reinspect first.")
+            return
+        explicit = False
+        note = ""
+        if self.refine_session.approval_mode in (ApprovalMode.SUGGEST_ONLY, ApprovalMode.APPROVE_EACH) or item.risk_tier == "T2":
+            dlg = RepairApprovalDialog(item, parent=self)
+            if not dlg.exec():
+                return
+            explicit = True
+            note = dlg.approval_note
+        self._launch_refine_preview_worker(proposal_id, explicit, note)
+
+    def _launch_refine_preview_worker(self, proposal_id: str, explicit: bool, note: str) -> None:
+        if self._refine_worker and self._refine_worker.isRunning():
+            return
+        self.right_panel.refine_panel.set_running(True)
+        self._refine_worker = RefinementSessionWorker(
+            self.refine_session,
+            "preview",
+            proposal_id=proposal_id,
+            explicit_human_approval=explicit,
+            approval_note=note,
+            parent=self,
+        )
+        self._refine_worker.preview_ready.connect(self._on_refine_preview_ready)
+        self._refine_worker.state_changed.connect(self.control_bar.set_job_state)
+        self._refine_worker.error_occurred.connect(lambda m: self._show_error("Preview Failed", RuntimeError(m)))
+        self._refine_worker.session_finished.connect(lambda _r: self.right_panel.refine_panel.set_running(False))
+        self._refine_worker.start()
+
+    def _on_refine_preview_ready(self, preview: RepairPreviewResult) -> None:
+        self._refresh_refine_ui()
+        if preview.preview_glb_path and Path(preview.preview_glb_path).exists():
+            vp = self.viewport_panel.viewport
+            vp.set_compare_labels("BEFORE (Accepted)", "PREVIEW (Uncommitted)")
+            vp.load_compare_model_async(
+                preview.base_mesh_path,
+                on_loaded=lambda _m: vp.load_model_async(
+                    preview.preview_glb_path,
+                    frame_camera=False,
+                    on_loaded=lambda _m2: self.viewport_panel.set_direct_compare_mode("wipe"),
+                ),
+            )
+        self.statusBar().showMessage(
+            f"Preview ready ({preview.outcome.value}, can_accept={preview.can_accept}).",
+            6000,
+        )
+
+    def _on_compare_preview_mode(self, mode: str) -> None:
+        self.viewport_panel.set_direct_compare_mode(mode)
+
+    def accept_refine_preview(self) -> None:
+        try:
+            entry = self.refine_session.accept_preview()
+            self.viewport_panel.set_direct_compare_mode("none")
+            self._load_viewport_async(entry.mesh_path, frame_camera=False)
+            self._refresh_refine_ui()
+            self.statusBar().showMessage(f"Accepted repair → checkpoint '{entry.label}'.", 5000)
+        except Exception as exc:
+            self._show_error("Accept Preview Blocked", exc)
+
+    def reject_refine_preview(self) -> None:
+        try:
+            rej = self.refine_session.reject_preview(reason="user_rejected_preview")
+            self.viewport_panel.set_direct_compare_mode("none")
+            if self.refine_session.active_mesh_path:
+                self._load_viewport_async(self.refine_session.active_mesh_path, frame_camera=False)
+            self._refresh_refine_ui()
+            self.statusBar().showMessage(f"Rejected preview ({rej.operation_name}); active mesh unchanged.", 5000)
+        except Exception as exc:
+            self._show_error("Reject Preview Failed", exc)
+
+    def retry_refine_preview(self) -> None:
+        prev = self.refine_session.active_preview
+        if prev is None:
+            return
+        pid = prev.proposal_id
+        self.refine_session.reject_preview(reason="user_requested_retry")
+        self.request_refine_preview(pid)
+
+    def restore_refine_checkpoint(self, entry_id: str) -> None:
+        try:
+            entry = self.refine_session.restore_checkpoint(entry_id)
+            self.viewport_panel.set_direct_compare_mode("none")
+            self._load_viewport_async(entry.mesh_path, frame_camera=False)
+            self._refresh_refine_ui()
+            self.statusBar().showMessage(f"Restored '{entry.label}' (later versions preserved).", 5000)
+        except Exception as exc:
+            self._show_error("Restore Checkpoint Failed", exc)
+
+    def return_refine_to_original(self) -> None:
+        try:
+            entry = self.refine_session.return_to_original()
+            self.viewport_panel.set_direct_compare_mode("none")
+            self._load_viewport_async(entry.mesh_path, frame_camera=False)
+            self._refresh_refine_ui()
+            self.statusBar().showMessage("Returned to immutable original baseline.", 5000)
+        except Exception as exc:
+            self._show_error("Return to Original Failed", exc)
+
+    def compare_refine_checkpoints(self, before_id: str, after_id: str) -> None:
+        b = next((e for e in self.refine_session.timeline if e.id == before_id), None)
+        a = next((e for e in self.refine_session.timeline if e.id == after_id), None)
+        if b is None or a is None:
+            return
+        vp = self.viewport_panel.viewport
+        vp.set_compare_labels(f"BEFORE ({b.label[:18]})", f"AFTER ({a.label[:18]})")
+        vp.load_compare_model_async(
+            b.mesh_path,
+            on_loaded=lambda _m: vp.load_model_async(
+                a.mesh_path,
+                frame_camera=False,
+                on_loaded=lambda _m2: self.viewport_panel.set_direct_compare_mode("wipe"),
+            ),
+        )
+
+    def save_refine_version_copy(self) -> None:
+        try:
+            out = self.refine_session.save_version_copy(label="refined")
+            self.left_panel.refresh_assets()
+            QMessageBox.information(self, "Saved Refined Version", f"Saved separate versioned copy:\n{out}")
+        except Exception as exc:
+            self._show_error("Save Version Failed", exc)
+
+    def start_refine_session(self, config: InteractiveSessionConfig) -> None:
+        if self.project is None or self.refine_session.active_mesh_path is None:
+            QMessageBox.information(self, "No Active Model", "Open a project with an active model first.")
+            return
+        if self._refine_worker and self._refine_worker.isRunning():
+            return
+        self.right_panel.refine_panel.set_running(True)
+        self._refine_worker = RefinementSessionWorker(
+            self.refine_session,
+            "run_session",
+            config=config,
+            parent=self,
+        )
+        self._refine_worker.progress_updated.connect(self.right_panel.refine_panel.update_progress)
+        self._refine_worker.proposals_ready.connect(self._on_refine_proposals_ready)
+        self._refine_worker.state_changed.connect(self.control_bar.set_job_state)
+        self._refine_worker.error_occurred.connect(lambda m: self._show_error("Refine Session Failed", RuntimeError(m)))
+        self._refine_worker.session_finished.connect(lambda _r: (self.right_panel.refine_panel.set_running(False), self._refresh_refine_ui()))
+        self._refine_worker.start()
+
+    def recycle_render_worker_now(self) -> None:
+        def _do():
+            return self.render_worker.maybe_recycle_at_boundary(force=True, reason="manual_user_request")
+
+        def _on_ok(ev) -> None:
+            self.right_panel.refine_panel.update_worker_telemetry(self.render_worker.telemetry())
+            msg = f"Recycled render worker (PID {ev['old_pid']})." if ev else "Render worker was already idle."
+            self.statusBar().showMessage(msg, 4000)
+
+        self._run_bg_task("recycle_render_worker", _do, on_success=_on_ok, busy_message="Recycling headless render worker…")
+
+    def open_refined_in_live_blender(self) -> None:
+        if self.project is None or self.refine_session.active_mesh_path is None:
+            QMessageBox.information(self, "Unavailable", "Open a project and load a model first.")
+            return
+        exe = self.settings.blender_executable
+        proj = self.project
+        mesh_p = self.refine_session.active_mesh_path
+        ckpt_id = self.refine_session.active_checkpoint_id
+
+        def _do():
+            return self.blender_sync.open_refined_in_live_blender(self.bridge, exe, proj, mesh_p, checkpoint_id=ckpt_id)
+
+        def _on_ok(res: dict) -> None:
+            self._update_blender_ui_state()
+            self._handle_sync_result(res)
+
+        self._run_bg_task("open_refined_live", _do, on_success=_on_ok, busy_message="Opening Forge3D_Refined in Live Blender…")
+
+    def sync_refined_to_blender(self, force_overwrite: bool = False) -> None:
+        if not self.bridge.is_connected or self.refine_session.active_mesh_path is None:
+            QMessageBox.information(self, "Unavailable", "Connect Blender and load a model first.")
+            return
+        mesh_p = self.refine_session.active_mesh_path
+        ckpt_id = self.refine_session.active_checkpoint_id
+
+        self._run_bg_task(
+            "sync_refined",
+            lambda: self.blender_sync.push_refined_mesh(
+                self.bridge,
+                mesh_p,
+                checkpoint_id=ckpt_id,
+                force_overwrite_manual=force_overwrite,
+            ),
+            on_success=self._handle_sync_result,
+            busy_message="Syncing Forge3D_Refined to Blender…",
+        )
+
+    def _handle_sync_result(self, res: dict) -> None:
+        if res.get("conflict"):
+            dlg = SyncConflictDialog(
+                str(res.get("expected_fingerprint") or ""),
+                str(res.get("blender_fingerprint") or ""),
+                int(res.get("blender_vertex_count") or 0),
+                parent=self,
+            )
+            dlg.exec()
+            if dlg.choice == SyncConflictDialog.ACTION_PULL:
+                self.pull_blender_refined_edits()
+            elif dlg.choice == SyncConflictDialog.ACTION_OVERWRITE:
+                self.sync_refined_to_blender(force_overwrite=True)
+            return
+        snap = self.blender_sync.check_status(self.bridge, active_mesh_sha256=self.refine_session.active_mesh_sha256)
+        self.right_panel.refine_panel.update_sync_status(snap)
+        self.statusBar().showMessage(snap.message, 5000)
+
+    def pull_blender_refined_edits(self) -> None:
+        if not self.bridge.is_connected or self.project is None:
+            QMessageBox.information(self, "Unavailable", "Requires an open project and connected Blender session.")
+            return
+        proj = self.project
+
+        def _on_ok(res: dict) -> None:
+            entry = self.refine_session.register_manual_blender_pull(res["glb_path"], res.get("blend_path", ""))
+            self._load_viewport_async(entry.mesh_path, frame_camera=False)
+            self._refresh_refine_ui()
+            self._refresh_project_tables()
+            snap = self.blender_sync.check_status(self.bridge, active_mesh_sha256=self.refine_session.active_mesh_sha256)
+            self.right_panel.refine_panel.update_sync_status(snap)
+            self.statusBar().showMessage("Pulled manual Blender edits; old proposals marked stale.", 5000)
+
+        self._run_bg_task(
+            "pull_manual_edits",
+            lambda: self.blender_sync.pull_manual_edits(self.bridge, proj),
+            on_success=_on_ok,
+            busy_message="Pulling manual edits from Forge3D_Refined…",
+        )
 
     def _refresh_project_tables(self) -> None:
         if self.project is None:
@@ -833,15 +1311,15 @@ class MainWindow(QMainWindow):
         if mesh_path is None:
             QMessageBox.information(self, "No Model Loaded", "Load or generate a 3D model first.")
             return
-        if self._refine_worker and self._refine_worker.isRunning():
+        if self._refine_run_worker and self._refine_run_worker.isRunning():
             QMessageBox.information(self, "Refinement Active", "A refinement run is already active.")
             return
 
         from forge3d.refinement.schemas import ApprovalMode
 
-        panel = self.right_panel.refine_panel
+        panel = self.right_panel.run_refine_panel
         panel.set_running(True)
-        self._refine_worker = RefinementWorker(
+        self._refine_run_worker = RefinementWorker(
             mesh_path,
             self.project,
             blender_executable=self.settings.blender_executable,
@@ -851,18 +1329,18 @@ class MainWindow(QMainWindow):
             enable_deformation=deformation,
             parent=self,
         )
-        worker = self._refine_worker
+        worker = self._refine_run_worker
         worker.status.connect(self._on_refine_status)
         worker.succeeded.connect(self._on_refine_finished)
         worker.failed.connect(self._on_refine_failed)
         worker.start()
 
     def _on_refine_status(self, message: str) -> None:
-        self.right_panel.refine_panel.append_status(message)
+        self.right_panel.run_refine_panel.append_status(message)
         self.statusBar().showMessage(f"[Refine] {message}", 2000)
 
     def _on_refine_finished(self, summary: dict) -> None:
-        panel = self.right_panel.refine_panel
+        panel = self.right_panel.run_refine_panel
         panel.set_running(False)
         panel.set_summary(summary)
         msg = (
@@ -873,28 +1351,28 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Refinement Complete", msg)
 
     def _on_refine_failed(self, msg: str, tb: str) -> None:
-        self.right_panel.refine_panel.set_running(False)
-        self.right_panel.refine_panel.append_status(f"Refinement failed: {msg}")
+        self.right_panel.run_refine_panel.set_running(False)
+        self.right_panel.run_refine_panel.append_status(f"Refinement failed: {msg}")
         QMessageBox.warning(self, "Refinement Failed", msg)
 
     def _refine_pause(self) -> None:
-        if self._refine_worker:
-            self._refine_worker.pause()
-            self.right_panel.refine_panel.set_paused(True)
+        if self._refine_run_worker:
+            self._refine_run_worker.pause()
+            self.right_panel.run_refine_panel.set_paused(True)
 
     def _refine_resume(self) -> None:
-        if self._refine_worker:
-            self._refine_worker.resume()
-            self.right_panel.refine_panel.set_paused(False)
+        if self._refine_run_worker:
+            self._refine_run_worker.resume()
+            self.right_panel.run_refine_panel.set_paused(False)
 
     def _refine_stop(self) -> None:
-        if self._refine_worker:
-            self._refine_worker.stop()
+        if self._refine_run_worker:
+            self._refine_run_worker.stop()
             self.statusBar().showMessage("[Refine] Stop requested — rolling back at next check point.", 4000)
 
     def _refine_estop(self) -> None:
-        if self._refine_worker:
-            self._refine_worker.e_stop()
+        if self._refine_run_worker:
+            self._refine_run_worker.e_stop()
             self.statusBar().showMessage(
                 "[Refine] Emergency stop — terminating Forge3D-owned Blender PIDs.", 4000
             )
@@ -935,7 +1413,7 @@ class MainWindow(QMainWindow):
             _restore,
             on_success=lambda out: (
                 self.statusBar().showMessage(f"Restored checkpoint → {out}", 4000),
-                self.right_panel.refine_panel.append_status(f"Checkpoint restored: {out}"),
+                self.right_panel.run_refine_panel.append_status(f"Checkpoint restored: {out}"),
             ),
             busy_message="Restoring refinement checkpoint…",
         )
@@ -1536,16 +2014,25 @@ class MainWindow(QMainWindow):
 
     # --- Live Interruption Controls ---
     def pause_job(self) -> None:
+        if self._refine_worker and self._refine_worker.isRunning():
+            self._refine_worker.pause()
+            self.statusBar().showMessage("Refine pause requested — pausing after current step.", 4000)
         if self._worker and self._worker.isRunning():
             self._worker.pause()
             self.statusBar().showMessage("Pause requested — pausing before next step.", 4000)
 
     def resume_job(self) -> None:
+        if self._refine_worker and self._refine_worker.isRunning():
+            self._refine_worker.resume()
+            self.statusBar().showMessage("Resumed refinement session.", 4000)
         if self._worker and self._worker.isRunning():
             self._worker.resume()
             self.statusBar().showMessage("Resumed job execution.", 4000)
 
     def stop_job(self) -> None:
+        if self._refine_worker and self._refine_worker.isRunning():
+            self._refine_worker.cancel()
+            self.statusBar().showMessage("Refine stop requested — halting at next safe boundary.", 4000)
         if self._gen_worker and self._gen_worker.isRunning():
             self._gen_worker.cancel()
             self.statusBar().showMessage("AI generation cancellation requested…", 4000)
@@ -1554,13 +2041,15 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Stop requested — halting at next safe opportunity.", 4000)
 
     def emergency_stop(self) -> None:
+        if self._refine_worker and self._refine_worker.isRunning():
+            self._refine_worker.cancel()
         if self._gen_worker and self._gen_worker.isRunning():
             self._gen_worker.cancel()
         if self._insp_worker and self._insp_worker.isRunning():
             self._insp_worker.cancel()
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
-        killed_bl = self.bridge.emergency_stop()
+        killed_bl = self.bridge.emergency_stop() + self.render_worker.emergency_stop()
         killed_ai = self.ai_backend.emergency_stop()
         killed_vis = self.vision_backend.emergency_stop()
         self.gpu_manager.mark_unloaded("generation")
@@ -1569,6 +2058,9 @@ class MainWindow(QMainWindow):
         self.right_panel.generation_panel.set_running(False)
         self.right_panel.generation_panel.finish_progress(ok=False, cancelled=True)
         self.right_panel.inspection_panel.set_running(False)
+        self.right_panel.refine_panel.set_running(False)
+        self.right_panel.run_refine_panel.set_running(False)
+        self.right_panel.refine_panel.update_worker_telemetry(self.render_worker.telemetry())
         self.bottom_panel.set_job_summary("Cancelled by Emergency Stop.", completed=False)
         self.model_manager_page.refresh()
         self.right_panel.generation_panel.refresh_models()
@@ -1688,6 +2180,15 @@ class MainWindow(QMainWindow):
         self.bottom_panel.set_vram_budget(new_settings.gpu_vram_budget_mb)
         self.gpu_manager.budget_mb = float(new_settings.gpu_vram_budget_mb)
         self.gpu_manager.reserve_mb = float(new_settings.gpu_vram_reserve_mb)
+        self.render_worker.configure(
+            blender_executable=new_settings.blender_executable,
+            max_rss_mb=float(new_settings.render_worker_max_rss_mb),
+            max_jobs=int(new_settings.render_worker_max_jobs),
+            idle_timeout_s=float(new_settings.render_worker_idle_timeout_s),
+        )
+        self.refine_session.blender_executable = new_settings.blender_executable
+        self.right_panel.refine_panel.settings = new_settings
+        self.right_panel.refine_panel.update_worker_telemetry(self.render_worker.telemetry())
         self.library_page.settings = new_settings
         self.model_manager_page.settings = new_settings
         self.model_manager_page.refresh()
@@ -1711,7 +2212,7 @@ class MainWindow(QMainWindow):
         self.left_panel.setVisible(True)
         self.right_panel.setVisible(True)
         self.bottom_panel.setVisible(True)
-        self.h_splitter.setSizes([280, 760, 360])
+        self.h_splitter.setSizes([240, 720, 360])
         self.v_splitter.setSizes([600, 195])
 
     def _show_error(self, title: str, exc: Exception, tb_text: str = "") -> None:
@@ -1750,8 +2251,17 @@ class MainWindow(QMainWindow):
             self._insp_worker.cancel()
             self._insp_worker.wait(1500)
 
+        if self._refine_worker and self._refine_worker.isRunning():
+            self._refine_worker.cancel()
+            self._refine_worker.wait(1500)
+
+        if self._refine_run_worker and self._refine_run_worker.isRunning():
+            self._refine_run_worker.stop()
+            self._refine_run_worker.wait(1500)
+
         self.ai_backend.shutdown()
         self.vision_backend.shutdown()
+        self.render_worker.shutdown()
 
         if self.bridge.is_connected:
             self.bridge.disconnect(graceful=True)

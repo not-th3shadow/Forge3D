@@ -8,8 +8,11 @@ import json
 from pathlib import Path
 from typing import Any
 
+import textwrap
+
 from PIL import Image, ImageDraw, ImageFont
 
+from forge3d.inspection.comparison import OVERLAY_LEGEND_TEXT
 from forge3d.refinement.visual_report_4b import build_deformation_panel
 
 
@@ -71,25 +74,41 @@ def build_real_world_proposal_card(
     bboxes_norm: list[list[float]],
     subtitle: str,
     out_path: str | Path,
+    clay_bboxes_norm: list[list[float]] | None = None,
+    ref_bboxes_norm: list[list[float]] | None = None,
+    details_lines: list[str] | None = None,
 ) -> Path:
-    """Create a 3-tile human-review proposal card (Reference | Clay + Proposal ROI | Overlay)."""
+    """Create a 3-tile human-review proposal card with unclipped headers & canonical legend.
+
+    ``clay_bboxes_norm`` are mapped into raw clay render coordinates via inverse registration;
+    ``ref_bboxes_norm`` (or ``bboxes_norm`` fallback) remain in reference/overlay coordinates.
+    """
     sz = 360
     pad = 14
-    hdr = 54
+    hdr = 56
+    wrapped_footer: list[str] = []
+    for ln in details_lines or []:
+        wrapped_footer.extend(textwrap.wrap(str(ln), width=132) or [""])
+    ftr_h = (16 + len(wrapped_footer) * 19) if wrapped_footer else 0
     w = pad + 3 * (sz + pad)
-    h = hdr + sz + pad
+    h = hdr + sz + pad + ftr_h
     canvas = Image.new("RGB", (w, h), (22, 24, 30))
     draw = ImageDraw.Draw(canvas)
     try:
         font = ImageFont.truetype("segoeui.ttf", 14)
+        font_sm = ImageFont.truetype("segoeui.ttf", 13)
         font_b = ImageFont.truetype("segoeuib.ttf", 17)
     except Exception:
         font = ImageFont.load_default()
+        font_sm = font
         font_b = font
     draw.text((pad, 8), f"Human-Review Proposal (suggest_only) — {project_name} ({view})", fill=(240, 244, 250), font=font_b)
-    draw.text((pad, 31), subtitle, fill=(175, 195, 215), font=font)
+    draw.text((pad, 31), subtitle[:145], fill=(175, 195, 215), font=font)
 
-    def _tile(img_p: Path | None, col_i: int, label: str, draw_boxes: bool = False) -> None:
+    eff_clay_boxes = clay_bboxes_norm if clay_bboxes_norm is not None else bboxes_norm
+    eff_ref_boxes = ref_bboxes_norm if ref_bboxes_norm is not None else bboxes_norm
+
+    def _tile(img_p: Path | None, col_i: int, label: str, boxes: list[list[float]] | None = None, box_col: tuple[int, int, int] = (255, 180, 50)) -> None:
         x = pad + col_i * (sz + pad)
         y = hdr
         if img_p is not None and img_p.exists():
@@ -100,22 +119,29 @@ def build_real_world_proposal_card(
             canvas.paste(bg, (x, y))
         else:
             draw.rectangle([x, y, x + sz, y + sz], fill=(38, 42, 50))
-        if draw_boxes:
-            for bb in bboxes_norm:
+        if boxes:
+            for bb in boxes:
                 if len(bb) == 4:
                     bx0, by0, bx1, by1 = bb
                     draw.rectangle(
                         [x + bx0 * sz, y + by0 * sz, x + bx1 * sz, y + by1 * sz],
-                        outline=(255, 180, 50),
+                        outline=box_col,
                         width=3,
                     )
         draw.rectangle([x, y, x + sz, y + sz], outline=(78, 86, 102), width=1)
-        draw.rectangle([x, y, x + 210, y + 22], fill=(16, 18, 22))
-        draw.text((x + 6, y + 3), label, fill=(235, 238, 244), font=font)
+        # Full tile-width header bar so legends like OVERLAY_LEGEND_TEXT NEVER clip!
+        draw.rectangle([x, y, x + sz, y + 24], fill=(16, 18, 22))
+        draw.text((x + 8, y + 3), label, fill=(235, 238, 244), font=font_sm)
 
     _tile(ref_image, 0, "Reference")
-    _tile(clay_image, 1, "Current Clay + ROI", draw_boxes=True)
-    _tile(overlay_image, 2, "Ref Diff Overlay (Red=Ex, Blu=Mi)")
+    _tile(clay_image, 1, "Current Clay + Mapped ROI", boxes=eff_clay_boxes, box_col=(255, 180, 50))
+    _tile(overlay_image, 2, OVERLAY_LEGEND_TEXT, boxes=eff_ref_boxes, box_col=(255, 210, 90))
+
+    if wrapped_footer:
+        fy = hdr + sz + 8
+        draw.rectangle([pad, fy, w - pad, h - 8], fill=(28, 32, 40), outline=(62, 70, 86), width=1)
+        for i, fl in enumerate(wrapped_footer):
+            draw.text((pad + 10, fy + 6 + i * 19), fl, fill=(205, 215, 228), font=font_sm)
 
     op = Path(out_path)
     op.parent.mkdir(parents=True, exist_ok=True)

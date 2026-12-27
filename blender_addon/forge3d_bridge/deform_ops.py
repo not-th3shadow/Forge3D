@@ -615,21 +615,27 @@ def deform_localized_region(
                 bm_sub.faces.ensure_lookup_table()
                 mw_s = obj.matrix_world
                 pre_f_cnt = len(bm_sub.faces)
+                pre_nm = sum(1 for e in bm_sub.edges if not e.is_manifold)
                 max_new_edges = max(4, int(pre_f_cnt * 0.12))
-                sub_edges = []
+                cand_edges: list[tuple[float, bmesh.types.BMEdge]] = []
                 for e in bm_sub.edges:
-                    if len(sub_edges) >= max_new_edges:
-                        break
                     if e.seam or (len(e.link_faces) == 2 and e.link_faces[0].material_index != e.link_faces[1].material_index):
                         continue
                     k0 = _quantized_key(e.verts[0].co)
                     k1 = _quantized_key(e.verts[1].co)
-                    if weights.get(k0, 0.0) >= 0.45 and weights.get(k1, 0.0) >= 0.45:
-                        sub_edges.append(e)
+                    if weights.get(k0, 0.0) >= 0.35 and weights.get(k1, 0.0) >= 0.35:
+                        wlen = ((mw_s @ e.verts[1].co) - (mw_s @ e.verts[0].co)).length
+                        cand_edges.append((wlen, e))
+                # Prioritize longest high-strain edges inside the target zone (<=12% edges, <=35% face growth)
+                cand_edges.sort(key=lambda pair: pair[0], reverse=True)
+                sub_edges = [e for _wl, e in cand_edges[:max_new_edges]]
                 if sub_edges:
                     bmesh.ops.subdivide_edges(bm_sub, edges=sub_edges, cuts=1, use_grid_fill=True)
+                    bmesh.ops.triangulate(bm_sub, faces=list(bm_sub.faces))
+                    bm_sub.edges.ensure_lookup_table()
                     bm_sub.faces.ensure_lookup_table()
-                    if len(bm_sub.faces) <= int(pre_f_cnt * 1.35) + 8:
+                    post_nm = sum(1 for e in bm_sub.edges if not e.is_manifold)
+                    if post_nm <= pre_nm and len(bm_sub.faces) <= int(pre_f_cnt * 1.35) + 8:
                         bm_sub.to_mesh(obj.data)
                         obj.data.update()
                         adaptive_subdivided_any = True
@@ -719,16 +725,20 @@ def deform_localized_region(
                     if ctrl_pts:
                         num = Vector((0.0, 0.0, 0.0))
                         den = 0.0
+                        min_sigma = 0.085 * scene_diag
                         for c_pos, c_dlt, c_rad in ctrl_pts:
+                            sigma = max(c_rad, min_sigma)
                             d = (wp - c_pos).length
-                            if d <= c_rad * 2.5:
-                                cw = math.exp(-2.2 * (d / c_rad) ** 2)
+                            if d <= sigma * 3.0:
+                                cw = math.exp(-1.8 * (d / sigma) ** 2)
                                 num += c_dlt * cw
                                 den += cw
                         if den > 1e-8:
-                            dw = (num / den) * w
+                            w_smooth = w * w * (3.0 - 2.0 * w)
+                            dw = (num / den) * w_smooth
                     elif dir_vec is not None:
-                        dw = dir_vec * (float(displacement_scale_norm) * scene_diag * w)
+                        w_smooth = w * w * (3.0 - 2.0 * w)
+                        dw = dir_vec * (float(displacement_scale_norm) * scene_diag * w_smooth)
                 elif eff_mode == "tube_slice_correct":
                     if parsed_slices:
                         # Project vertex onto longitudinal axis of first slice frame
@@ -768,9 +778,10 @@ def deform_localized_region(
                         rel = wp - ctr_i
                         c1 = rel.dot(t1_i)
                         c2 = rel.dot(t2_i)
-                        # Blend scale & shift strictly by geodesic weight w * band_fade * displacement_scale_norm
+                        # Smooth Hermite root taper eliminates vertical triangle shading creases above locked bases
                         step_frac = max(0.05, min(1.5, abs(float(displacement_scale_norm)))) if displacement_scale_norm != 0 else 1.0
-                        eff_w = w * band_fade * step_frac
+                        w_herm = w * w * (3.0 - 2.0 * w)
+                        eff_w = w_herm * band_fade * step_frac
                         dw = t1_i * (c1 * (sc1_i - 1.0) * eff_w) + t2_i * (c2 * (sc2_i - 1.0) * eff_w) + sh_i * eff_w
                 elif eff_mode == "surface_project":
                     if proj_plane is not None:
@@ -778,6 +789,46 @@ def deform_localized_region(
                         signed_d = (wp - p_ctr).dot(p_nrm)
                         blend = max(0.0, min(1.0, abs(float(displacement_scale_norm))))
                         dw = -p_nrm * (signed_d * blend * w)
+
+                # Safe other-object outward clearance guard: ONLY block outward moves pushing INTO neighbor AABB
+                # (never block inward shrinkage of an oversized protrusion!)
+                is_outward_move = (
+                    (eff_mode in ("normal_push_pull", "directional_displace", "proportional_adjust") and float(displacement_scale_norm) > 0.0)
+                    or (eff_mode == "contour_pull" and dw.dot(wp - t_centroid) > 0.0)
+                )
+                if other_boxes and is_outward_move and dw.length > 1e-8:
+                    clr_pad = 0.008 * scene_diag
+                    nw_try = wp + dw
+                    for ob_min, ob_max in other_boxes:
+                        if _point_in_aabb(nw_try, ob_min - Vector((clr_pad, clr_pad, clr_pad)), ob_max + Vector((clr_pad, clr_pad, clr_pad)), eps=0.0):
+                            # Check closest face axis toward neighbor box and clamp component pointing INTO box
+                            in_before = _point_in_aabb(wp, ob_min - Vector((clr_pad, clr_pad, clr_pad)), ob_max + Vector((clr_pad, clr_pad, clr_pad)), eps=0.0)
+                            if not in_before:
+                                ob_ctr = (ob_min + ob_max) * 0.5
+                                to_obj = ob_ctr - wp
+                                # Find dominant separation axis outside the box
+                                sep_axis = None
+                                max_gap = 0.0
+                                for ax in range(3):
+                                    gap = 0.0
+                                    sgn = 0.0
+                                    if wp[ax] < ob_min[ax] - clr_pad:
+                                        gap = (ob_min[ax] - clr_pad) - wp[ax]
+                                        sgn = 1.0
+                                    elif wp[ax] > ob_max[ax] + clr_pad:
+                                        gap = wp[ax] - (ob_max[ax] + clr_pad)
+                                        sgn = -1.0
+                                    if gap > max_gap:
+                                        max_gap = gap
+                                        sep_axis = (ax, sgn)
+                                if sep_axis is not None:
+                                    ax, sgn = sep_axis
+                                    if dw[ax] * sgn > 0.0:
+                                        dw[ax] = max(-1e9, min(1e9, sgn * max(0.0, max_gap * 0.65)))
+                                elif to_obj.length > 1e-6:
+                                    tn = to_obj.normalized()
+                                    if dw.dot(tn) > 0.0:
+                                        dw -= tn * dw.dot(tn)
 
                 if enforce_internal_safety and dw.length > max_disp_world:
                     dw = dw.normalized() * max_disp_world
@@ -797,7 +848,7 @@ def deform_localized_region(
                 if dw.length > max_actual_disp:
                     max_actual_disp = dw.length
 
-            # Optional Taubin-style transition smoothing strictly on weighted keys (w == 0 pinned!)
+            # Optional inverse-edge-length weighted Taubin smoothing with tangential projection
             passes = max(0, min(6, int(transition_smoothing_passes)))
             lam = max(0.0, min(0.5, float(smoothing_factor)))
             if passes > 0 and lam > 0.0 and deltas_world:
@@ -805,24 +856,45 @@ def deform_localized_region(
                 if preserve_sharp:
                     for e in bm.edges:
                         if len(e.link_faces) == 2:
+                            f0, f1 = e.link_faces[0], e.link_faces[1]
                             try:
-                                if e.calc_face_angle(0.0) >= sharp_rad:
+                                if not (f0.smooth and f1.smooth and e.smooth):
                                     sharp_key_set.add(vert_keys[e.verts[0].index])
                                     sharp_key_set.add(vert_keys[e.verts[1].index])
+                                elif e.calc_face_angle(0.0) >= sharp_rad:
+                                    # Keep smooth-shaded active core free to relax wrinkles
+                                    k0, k1 = vert_keys[e.verts[0].index], vert_keys[e.verts[1].index]
+                                    if k0 not in deltas_world or k1 not in deltas_world:
+                                        sharp_key_set.add(k0)
+                                        sharp_key_set.add(k1)
                             except Exception:
                                 pass
                 smooth_keys = [k for k in deltas_world if k not in sharp_key_set]
                 for _p in range(passes):
-                    for factor in (lam, -lam * 0.92):
+                    for factor in (lam, -lam * 0.95):
                         updates: dict[tuple[int, int, int], Vector] = {}
                         for k in smooth_keys:
                             nbs = adj.get(k)
                             if not nbs:
                                 continue
-                            avg = sum((new_world_pos[nb] for nb, _el in nbs), Vector((0.0, 0.0, 0.0))) / float(len(nbs))
-                            w = weights[k]
-                            step = (avg - new_world_pos[k]) * (factor * min(1.0, w * 1.25))
-                            updates[k] = new_world_pos[k] + step
+                            w_sum = 0.0
+                            acc = Vector((0.0, 0.0, 0.0))
+                            pk = new_world_pos[k]
+                            for nb, _el in nbs:
+                                dlen = (new_world_pos[nb] - pk).length
+                                iw = 1.0 / max(1e-5, dlen)
+                                acc += new_world_pos[nb] * iw
+                                w_sum += iw
+                            if w_sum <= 1e-8:
+                                continue
+                            avg = acc / w_sum
+                            step = (avg - pk) * (factor * min(1.0, weights[k] * 1.15))
+                            # Blend 60% tangential / 40% isotropic to relax creases while preserving silhouette volume
+                            kn = key_normals.get(k)
+                            if kn is not None and kn.length > 1e-6:
+                                step_tan = step - kn * step.dot(kn)
+                                step = step_tan * 0.60 + step * 0.40
+                            updates[k] = pk + step
                         for k, up_w in updates.items():
                             new_world_pos[k] = up_w
                             nl = mw_inv @ up_w
@@ -854,6 +926,34 @@ def deform_localized_region(
                     if not bad_keys:
                         break
                     for bk in bad_keys:
+                        blended = (new_world_pos[bk] + key_world_pos[bk]) * 0.5
+                        new_world_pos[bk] = blended
+                        nl = mw_inv @ blended
+                        for vi in key_to_verts[bk]:
+                            bm.verts[vi].co = nl
+                    bm.normal_update()
+                    bm.faces.ensure_lookup_table()
+
+                # Local edge-stretch/shrink damping guard (prevents dent bowl lifts / pulls from tripping stretch/shrink gates)
+                for _edamp_pass in range(3):
+                    bad_e_keys: set[tuple[int, int, int]] = set()
+                    for ei, e in enumerate(bm.edges):
+                        k0 = vert_keys[e.verts[0].index]
+                        k1 = vert_keys[e.verts[1].index]
+                        if k0 not in deltas_world and k1 not in deltas_world:
+                            continue
+                        l0 = pre_edge_len[ei]
+                        if l0 <= 1e-7:
+                            continue
+                        ratio = e.calc_length() / l0
+                        if ratio > 2.15 or ratio < 0.42:
+                            if k0 in deltas_world:
+                                bad_e_keys.add(k0)
+                            if k1 in deltas_world:
+                                bad_e_keys.add(k1)
+                    if not bad_e_keys:
+                        break
+                    for bk in bad_e_keys:
                         blended = (new_world_pos[bk] + key_world_pos[bk]) * 0.5
                         new_world_pos[bk] = blended
                         nl = mw_inv @ blended
@@ -1140,15 +1240,49 @@ def relax_and_smooth_region(
             if not smooth_keys:
                 continue
             cur_pos = dict(key_world_pos)
+            # Area-weighted vertex normals for tangential projection (prevents volume shrinkage)
+            bm.normal_update()
+            rot3_r = mw.to_3x3()
+            key_nrms_r: dict[tuple[int, int, int], Vector] = {}
+            for f in bm.faces:
+                fn_w = rot3_r @ (f.normal * f.calc_area())
+                for v in f.verts:
+                    kv = vert_keys[v.index]
+                    if kv in weights:
+                        if kv not in key_nrms_r:
+                            key_nrms_r[kv] = fn_w.copy()
+                        else:
+                            key_nrms_r[kv] += fn_w
+            for kv in list(key_nrms_r.keys()):
+                if key_nrms_r[kv].length > 1e-10:
+                    key_nrms_r[kv].normalize()
+                else:
+                    del key_nrms_r[kv]
+
             for _p in range(n_passes):
-                for fac in (lam, -lam * 0.94):
+                for fac in (lam, -lam * 0.95):
                     updates: dict[tuple[int, int, int], Vector] = {}
                     for k in smooth_keys:
                         nbs = adj.get(k)
                         if not nbs:
                             continue
-                        avg = sum((cur_pos[nb] for nb, _el in nbs), Vector((0.0, 0.0, 0.0))) / float(len(nbs))
-                        updates[k] = cur_pos[k] + (avg - cur_pos[k]) * (fac * weights[k])
+                        w_sum = 0.0
+                        acc = Vector((0.0, 0.0, 0.0))
+                        pk = cur_pos[k]
+                        for nb, _el in nbs:
+                            dlen = (cur_pos[nb] - pk).length
+                            iw = 1.0 / max(1e-5, dlen)
+                            acc += cur_pos[nb] * iw
+                            w_sum += iw
+                        if w_sum <= 1e-8:
+                            continue
+                        avg = acc / w_sum
+                        step = (avg - pk) * (fac * weights[k])
+                        kn = key_nrms_r.get(k)
+                        if kn is not None:
+                            step_tan = step - kn * step.dot(kn)
+                            step = step_tan * 0.55 + step * 0.45
+                        updates[k] = pk + step
                     for k, np_w in updates.items():
                         cur_pos[k] = np_w
                         nl = mw_inv @ np_w

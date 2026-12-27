@@ -82,7 +82,9 @@ def _make_remaining_ref_discrepancy(
     after_clay: Path,
     size: int = 384,
 ) -> Image.Image:
-    """Visualize remaining discrepancy vs reference (Red=extra excess solid, Blue=missing solid)."""
+    """Visualize remaining discrepancy vs reference using canonical semantics (Red=Missing, Blue=Excess)."""
+    from forge3d.inspection.comparison import OVERLAY_EXCESS_RGBA, OVERLAY_MISSING_RGBA
+
     base = np.asarray(_load_rgb_on_bg(after_clay, size=size), dtype=np.uint8).copy()
     if not reference_image.exists() or not after_clay.exists():
         return Image.fromarray(base)
@@ -94,8 +96,8 @@ def _make_remaining_ref_discrepancy(
     out = (base.astype(np.float32) * 0.58).astype(np.uint8)
     extra = al_s & (~ref_s)
     missing = ref_s & (~al_s)
-    out[extra] = (238, 72, 62)     # Red = remaining excess geometry
-    out[missing] = (68, 158, 252)  # Blue = still missing / unfilled opening
+    out[missing] = OVERLAY_MISSING_RGBA[:3]  # Red = missing geometry (in ref, absent in model)
+    out[extra] = OVERLAY_EXCESS_RGBA[:3]     # Blue = excess geometry (in model, absent in ref)
     return Image.fromarray(out)
 
 
@@ -191,10 +193,16 @@ def render_comparison_pair(
     views: list[str] | None = None,
     resolution: int = 512,
     include_wireframe: bool = False,
+    include_normal: bool = False,
+    render_bridge: Any | None = None,
 ) -> tuple[InspectionRenderResult, InspectionRenderResult]:
     """Render before & after meshes with FROZEN identical camera framing and lighting."""
     req_views = views or ["front", "back", "left", "right", "front_left_3q"]
-    passes = ["clay", "silhouette", "wireframe"] if include_wireframe else ["clay", "silhouette"]
+    passes = ["clay", "silhouette"]
+    if include_wireframe:
+        passes.append("wireframe")
+    if include_normal:
+        passes.append("normal")
     b_cfg = InspectionRenderConfig(
         views=req_views,
         passes=passes,
@@ -202,7 +210,9 @@ def render_comparison_pair(
         camera_type="ORTHO",
         transparent_bg=True,
     )
-    b_ren = render_inspection_for_mesh(before_mesh, blender_executable, cache_root / "before", config=b_cfg)
+    b_ren = render_inspection_for_mesh(
+        before_mesh, blender_executable, cache_root / "before", config=b_cfg, render_bridge=render_bridge
+    )
     fixed_norm = build_fixed_normalization(b_ren)
     a_cfg = InspectionRenderConfig(
         views=req_views,
@@ -212,7 +222,9 @@ def render_comparison_pair(
         transparent_bg=True,
         fixed_normalization=fixed_norm,
     )
-    a_ren = render_inspection_for_mesh(after_mesh, blender_executable, cache_root / "after", config=a_cfg)
+    a_ren = render_inspection_for_mesh(
+        after_mesh, blender_executable, cache_root / "after", config=a_cfg, render_bridge=render_bridge
+    )
     return b_ren, a_ren
 
 

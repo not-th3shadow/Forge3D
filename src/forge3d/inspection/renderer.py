@@ -290,8 +290,14 @@ def render_inspection_for_mesh(
     force_rerender: bool = False,
     cancel_event: threading.Event | None = None,
     status_cb: Callable[[str], None] | None = None,
+    render_bridge: Any | None = None,
 ) -> InspectionRenderResult:
-    """Render (or load cached) standardized multi-angle inspection passes in an isolated Blender session."""
+    """Render (or load cached) standardized multi-angle inspection passes in an isolated Blender session.
+
+    When ``render_bridge`` (a dedicated headless ``BlenderBridge``) is supplied and connected,
+    renders execute over the persistent loopback session (saving Blender startup overhead on
+    every candidate) with automatic fallback to an isolated subprocess on any error.
+    """
     target = Path(mesh_path).resolve()
     if not target.exists():
         raise FileNotFoundError(f"Mesh file not found: {target}")
@@ -311,20 +317,62 @@ def render_inspection_for_mesh(
             f"at {cfg.resolution}px in isolated Blender…"
         )
     t0 = time.monotonic()
-    payload = {
-        "mode": "suite",
-        "mesh_path": str(target),
-        "output_dir": str(out_dir),
-        **cfg.normalized_dict(),
-    }
-    _run_blender_render_subprocess(blender_executable, payload, cancel_event=cancel_event)
+    used_bridge = False
+    managed_pool = render_bridge if hasattr(render_bridge, "acquire_bridge") and hasattr(render_bridge, "record_job_completed") else None
+    if render_bridge is not None and (managed_pool is not None or getattr(render_bridge, "is_connected", False)):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Inspection rendering cancelled by user.")
+        active_bridge = None
+        try:
+            active_bridge = managed_pool.acquire_bridge(blender_executable) if managed_pool is not None else render_bridge
+            out_dir.mkdir(parents=True, exist_ok=True)
+            active_bridge.execute_tool("reset_scene", {}, timeout=30.0)
+            active_bridge.execute_tool(
+                "import_model",
+                {"path": str(target), "merge_vertices": True, "import_shading": "NORMALS"},
+                timeout=60.0,
+            )
+            suite_params: dict[str, Any] = {
+                "output_dir": str(out_dir),
+                "views": list(cfg.views),
+                "passes": list(cfg.passes),
+                "resolution": int(cfg.resolution),
+                "camera_type": cfg.camera_type,
+                "transparent_bg": bool(cfg.transparent_bg),
+            }
+            if cfg.fixed_normalization is not None:
+                suite_params["fixed_normalization"] = cfg.fixed_normalization
+            active_bridge.execute_tool("render_inspection_suite", suite_params, timeout=180.0)
+            if _cache_complete(out_dir, cfg.views, cfg.passes):
+                used_bridge = True
+            if managed_pool is not None:
+                managed_pool.record_job_completed(f"render:{target.name}")
+                managed_pool.maybe_recycle_at_boundary()
+        except Exception as br_exc:
+            if managed_pool is not None:
+                try:
+                    managed_pool.release_bridge()
+                    managed_pool.maybe_recycle_at_boundary(force=True, reason=f"render_error:{type(br_exc).__name__}")
+                except Exception:
+                    pass
+            logger.warning("Persistent render_bridge failed (%s); falling back to isolated subprocess.", br_exc)
+
+    if not used_bridge:
+        payload = {
+            "mode": "suite",
+            "mesh_path": str(target),
+            "output_dir": str(out_dir),
+            **cfg.normalized_dict(),
+        }
+        _run_blender_render_subprocess(blender_executable, payload, cancel_event=cancel_event)
     dur = time.monotonic() - t0
     logger.info(
-        "Rendered inspection suite for %s (%d views, %s, %dpx) in %.2fs -> %s",
+        "Rendered inspection suite for %s (%d views, %s, %dpx, bridge=%s) in %.2fs -> %s",
         target.name,
         len(cfg.views),
         cfg.passes,
         cfg.resolution,
+        used_bridge,
         dur,
         out_dir,
     )

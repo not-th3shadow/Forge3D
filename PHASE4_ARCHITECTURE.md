@@ -1,12 +1,12 @@
 # Forge3D — Phase 3 Closure Review & Phase 4 Architectural Plan
 
-**Status**: **Milestones 4A, 4A.1, 4B, 4C & 4D Implemented & Verified**  
+**Status**: **Milestones 4A, 4A.1, 4B, 4C, 4C.1 & 4D Implemented & Verified** *(Phase 4 Complete — Phase 4.5 Regional Reconstruction In Progress)*  
 **Last Updated**: 2026-12-26  
 **Selected Direction**: **Deterministic-First Hybrid Inspection & Transactional Refinement Architecture**  
 **Target Hardware**: Windows 11 · AMD Ryzen 9 7900X · NVIDIA RTX 4070 Ti SUPER (16 GB VRAM) · 32 GB DDR5 · Blender 5.2.3 LTS
 
 > [!IMPORTANT]
-> **Milestones 4A, 4A.1, 4B & 4C** (transactional refinement loop, Authority Gate, `WorkingCopySandbox`, `RepairTransaction`, guarded Blender 5.2 repair/deformation/relaxation ops, GLB export fidelity & manifold-safe degenerate collapse, render-vs-geometric topology separation, geodesic vertex-group masks, DT-gradient multi-view silhouette & tube-slice correction, strict 8-gate `DeformationCompletionCriteria`, bounded multi-step `IterativeDeformationRunner`, supervised `suggest_only` real-world proposal cards, frozen-camera standalone embedded HTML proofs, SQLite `refinement_runs`/`refinement_steps`, and crash recovery) are **complete and verified** (`107 passed, 1 skipped` + `3/3` real-GPU pytest, warm desktop `max_stall_ms=221.2 ms`, `0` GL errors, `0` orphans). Re-evaluating Milestone 4B under strict 4C criteria honestly reclassified all 11/11 prior `fully_repaired` claims to `improved_but_incomplete`; under iterative 4C: **3/11** 4B dev `fully_repaired`, **2/4** 4B holdouts `fully_repaired`, **2/3** residual seam cases `fully_repaired`, **6/6** unsafe rollbacks, **2/7** fresh unseen 4C holdouts `fully_repaired` (`5/7` honest `improved_but_incomplete`). Milestone 4D remains pending explicit user approval.
+> **Phase 4 Milestones 4A–4D** are **complete and verified** (`124 passed, 1 skipped` + `3/3` real-GPU pytest, `scripts/run_phase4d_validation.py` **`PASS` `13/13`** in `166.61s`, `gl_errors=0`, `orphans=0`, `originals_sha256_intact=True`, standalone HTML report `milestone4d_report.html` `4.53 MB`). Milestone 4D delivered the interactive `Refine Studio` workspace, 4 approval modes (`suggest_only` default), non-destructive previews, persistent branching SQLite `refinement_timeline`/`refinement_rejections`, OpenGL 3.3 Core `normals`/`curvature`/draggable `wipe` compare & 3D overlays, paired contour-shift detection (`contour_deviation` → `T2 deform_localized_region`), live Blender `Forge3D_Refined` sync w/ manual-edit conflict detection & disconnect recovery, `ManagedRenderWorker` boundary recycling, and the permanent 4-tier testing workflow. Phase 4.5 (Regional Reconstruction), Phase 5 (Texturing), and rigging remain pending explicit user approval.
 
 ---
 

@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from forge3d.inspection.comparison import OVERLAY_LEGEND_TEXT
 from forge3d.inspection.renderer import InspectionRenderResult
 from forge3d.refinement.visual_report import (
     _compose_panel,
@@ -105,6 +106,47 @@ def _make_split_wireframe(before_wire: Path, after_wire: Path, bbox_norm: list[f
     return comp
 
 
+def _make_normal_curvature_tile(
+    before_norm: Path,
+    after_norm: Path,
+    size: int = 320,
+) -> Image.Image:
+    """Render Before | After clay normal-gradient heatmap (strictly clay geometry, never RGB ref)."""
+    import cv2
+
+    def _grad_rgb(np_path: Path) -> np.ndarray:
+        if not np_path.exists():
+            return np.full((size, size, 3), 30, dtype=np.uint8)
+        im = cv2.imread(str(np_path), cv2.IMREAD_UNCHANGED)
+        if im is None:
+            return np.full((size, size, 3), 30, dtype=np.uint8)
+        alpha = im[:, :, 3] > 20 if (im.ndim == 3 and im.shape[2] == 4) else np.ones(im.shape[:2], dtype=bool)
+        bgr = im[:, :, :3].astype(np.float32) if im.ndim == 3 else cv2.cvtColor(im, cv2.COLOR_GRAY2BGR).astype(np.float32)
+        gx = cv2.Sobel(bgr, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(bgr, cv2.CV_32F, 0, 1, ksize=3)
+        mag = np.linalg.norm(gx, axis=2) + np.linalg.norm(gy, axis=2)
+        mag = np.where(alpha, np.clip(mag * 1.4, 0.0, 255.0), 0.0).astype(np.uint8)
+        heat = cv2.applyColorMap(mag, cv2.COLORMAP_INFERNO)
+        heat[~alpha] = (28, 31, 37)
+        rgb = cv2.cvtColor(heat, cv2.COLOR_BGR2RGB)
+        return cv2.resize(rgb, (size, size), interpolation=cv2.INTER_AREA)
+
+    gb = _grad_rgb(before_norm)
+    ga = _grad_rgb(after_norm)
+    half = size // 2
+    out = np.empty((size, size, 3), dtype=np.uint8)
+    out[:, :half] = gb[:, :half]
+    out[:, half:] = ga[:, half:]
+    img = Image.fromarray(out)
+    draw = ImageDraw.Draw(img)
+    draw.line([(half, 0), (half, size)], fill=(250, 200, 60), width=2)
+    draw.rectangle((4, 4, 62, 20), fill=(25, 28, 34))
+    draw.text((8, 6), "BEFORE", fill=(240, 175, 110))
+    draw.rectangle((size - 56, 4, size - 4, 20), fill=(25, 28, 34))
+    draw.text((size - 50, 6), "AFTER", fill=(130, 235, 165))
+    return img
+
+
 def build_deformation_panel(
     *,
     title: str,
@@ -118,12 +160,15 @@ def build_deformation_panel(
     target_bbox_norm: list[float] | None = None,
     protected_bboxes_norm: list[tuple[str, list[float]]] | None = None,
     tile_size: int = 320,
+    include_normal_diagnostic: bool = False,
 ) -> Path:
-    """Create 8-tile frozen-camera proof panel with geodesic falloff heatmap & wireframe comparison."""
+    """Create 8-tile (or 9-tile with clay normal-gradient) frozen-camera proof panel."""
     b_clay = before_ren.get_pass(view, "clay") or Path("")
     a_clay = after_ren.get_pass(view, "clay") or Path("")
     b_wire = before_ren.get_pass(view, "wireframe")
     a_wire = after_ren.get_pass(view, "wireframe")
+    b_norm = before_ren.get_pass(view, "normal")
+    a_norm = after_ren.get_pass(view, "normal")
 
     tiles: list[tuple[str, Image.Image]] = []
     if reference_image is not None and reference_image.exists():
@@ -140,13 +185,15 @@ def build_deformation_panel(
     tiles.append(("Before/After Diff (Frozen Cam)", _make_diff_overlay(b_clay, a_clay, tile_size)))
     if reference_image is not None and reference_image.exists():
         tiles.append((
-            "Remaining Ref Discrep. (Red=Ex, Blue=Miss)",
+            OVERLAY_LEGEND_TEXT,
             _make_remaining_ref_discrepancy(reference_image, a_clay, tile_size),
         ))
     zoom_box = target_bbox_norm if (target_bbox_norm and len(target_bbox_norm) == 4) else [0.18, 0.18, 0.82, 0.82]
     tiles.append(("Magnified Close-Up (Before | After)", _make_split_zoom(b_clay, a_clay, zoom_box, tile_size)))
     if b_wire and b_wire.exists() and a_wire and a_wire.exists():
         tiles.append(("Wireframe (Before | After)", _make_split_wireframe(b_wire, a_wire, zoom_box, tile_size)))
+    if include_normal_diagnostic and b_norm and b_norm.exists() and a_norm and a_norm.exists():
+        tiles.append(("Clay Normal-Grad (Before | After)", _make_normal_curvature_tile(b_norm, a_norm, tile_size)))
 
     return _compose_panel(title, subtitle, tiles, out_path, tile_size=tile_size, max_cols=4)
 

@@ -41,6 +41,8 @@ class ViewportPanel(QFrame):
 
     import_model_clicked = Signal()
     studio_preview_requested = Signal()
+    toggle_original_requested = Signal(bool)
+    expand_viewport_toggled = Signal(bool)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -51,21 +53,25 @@ class ViewportPanel(QFrame):
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(5)
 
-        # Row 1: Shading, Projection, Views, Frame, Import
+        # Row 1: Shading, Diagnostics, Projection, Frame, Expand, Import
         bar1 = QHBoxLayout()
-        bar1.setSpacing(4)
+        bar1.setSpacing(3)
 
         self._shading_group = QButtonGroup(self)
         for mode_id, lbl, tip in (
             ("solid", "Solid", "Neutral solid shading"),
             ("clay", "Clay", "Neutral studio clay inspection shader"),
-            ("material", "Material", "Material preview with studio lighting & glass translucency"),
+            ("material", "Mat", "Material preview with studio lighting & glass translucency"),
             ("wireframe", "Wire", "Wireframe edge topology overlay"),
+            ("normals", "Nrm", "World-space surface normal diagnostic shading"),
+            ("curvature", "Curv", "Surface curvature / faceting / cavity diagnostic shading"),
         ):
             b = QPushButton(lbl)
             b.setObjectName("toolbarBtn")
-            b.setIcon(make_icon(mode_id))
-            b.setIconSize(QSize(14, 14))
+            b.setStyleSheet("padding: 3px 6px; font-size: 7.9pt;")
+            if mode_id in ("solid", "clay", "material", "wireframe"):
+                b.setIcon(make_icon(mode_id))
+                b.setIconSize(QSize(12, 12))
             b.setCheckable(True)
             b.setChecked(mode_id == "material")
             b.setToolTip(tip)
@@ -78,8 +84,9 @@ class ViewportPanel(QFrame):
 
         self.ortho_btn = QPushButton("Persp")
         self.ortho_btn.setObjectName("toolbarBtn")
+        self.ortho_btn.setStyleSheet("padding: 3px 6px; font-size: 7.9pt;")
         self.ortho_btn.setIcon(make_icon("persp"))
-        self.ortho_btn.setIconSize(QSize(14, 14))
+        self.ortho_btn.setIconSize(QSize(12, 12))
         self.ortho_btn.setCheckable(True)
         self.ortho_btn.setToolTip("Toggle Perspective / Orthographic projection")
         self.ortho_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
@@ -88,76 +95,103 @@ class ViewportPanel(QFrame):
 
         bar1.addWidget(_make_separator())
 
-        view_defs = (
-            ("front", "Front", "Front orthographic direction (facing subject)"),
-            ("back", "Back", "Rear view"),
-            ("left", "Left", "Subject's anatomical Left side view"),
-            ("right", "Right", "Subject's anatomical Right side view"),
-            ("top", "Top", "Overhead top-down view"),
-            ("three_quarter", "3/4", "Three-quarter studio hero angle"),
-        )
-        for view_key, lbl, tip in view_defs:
-            vb = QPushButton(lbl)
-            vb.setObjectName("toolbarBtn")
-            vb.setToolTip(tip)
-            vb.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-            if view_key == "three_quarter":
-                vb.setIcon(make_icon("cube_view"))
-                vb.setIconSize(QSize(13, 13))
-            vb.clicked.connect(lambda _c=False, v=view_key: self.viewport.set_view_preset(v))
-            bar1.addWidget(vb)
-
         frame_btn = QPushButton("Frame")
         frame_btn.setObjectName("toolbarBtn")
+        frame_btn.setStyleSheet("padding: 3px 6px; font-size: 7.9pt;")
         frame_btn.setIcon(make_icon("frame"))
-        frame_btn.setIconSize(QSize(14, 14))
+        frame_btn.setIconSize(QSize(12, 12))
         frame_btn.setToolTip("Frame active model in view (or double-click viewport)")
         frame_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         frame_btn.clicked.connect(lambda: self.viewport.frame_model())
         bar1.addWidget(frame_btn)
 
         bar1.addStretch(1)
+        self.expand_btn = QPushButton("Expand")
+        self.expand_btn.setObjectName("toolbarBtn")
+        self.expand_btn.setStyleSheet("padding: 3px 7px; font-size: 7.9pt;")
+        self.expand_btn.setCheckable(True)
+        self.expand_btn.setToolTip("Toggle distraction-free expanded viewport (F11)")
+        self.expand_btn.toggled.connect(self.expand_viewport_toggled.emit)
+        bar1.addWidget(self.expand_btn)
+
         import_btn = QPushButton("Import")
         import_btn.setObjectName("toolbarBtn")
+        import_btn.setStyleSheet("padding: 3px 7px; font-size: 7.9pt;")
         import_btn.setIcon(make_icon("import"))
-        import_btn.setIconSize(QSize(14, 14))
+        import_btn.setIconSize(QSize(12, 12))
         import_btn.setToolTip("Import GLB, glTF, OBJ, or STL mesh into viewport")
         import_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         import_btn.clicked.connect(self.import_model_clicked.emit)
         bar1.addWidget(import_btn)
         root.addLayout(bar1)
 
-        # Row 2: Before/After Comparison + Reference Overlay
+        # Row 2: Camera View Presets + Before/After Comparison + Reference Overlay
         bar2 = QHBoxLayout()
-        bar2.setSpacing(6)
-        cmp_lbl = QLabel("Compare:")
+        bar2.setSpacing(4)
+        for view_key, lbl, tip in (
+            ("front", "Front", "Front orthographic direction (facing subject)"),
+            ("back", "Back", "Rear view"),
+            ("left", "Left", "Subject's anatomical Left side view"),
+            ("right", "Right", "Subject's anatomical Right side view"),
+            ("top", "Top", "Overhead top-down view"),
+            ("three_quarter", "3/4", "Three-quarter studio hero angle"),
+        ):
+            vb = QPushButton(lbl)
+            vb.setObjectName("toolbarBtn")
+            vb.setStyleSheet("padding: 2px 6px; font-size: 7.8pt; min-height: 20px;")
+            vb.setToolTip(tip)
+            vb.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+            vb.clicked.connect(lambda _c=False, v=view_key: self.viewport.set_view_preset(v))
+            bar2.addWidget(vb)
+
+        bar2.addWidget(_make_separator())
+        cmp_lbl = QLabel("Cmp:")
         cmp_lbl.setObjectName("secondary")
         bar2.addWidget(cmp_lbl)
         self.compare_combo = QComboBox()
-        self.compare_combo.setMinimumWidth(115)
-        self.compare_combo.setMaximumWidth(210)
+        self.compare_combo.setMinimumWidth(85)
+        self.compare_combo.setMaximumWidth(150)
         self.compare_combo.setToolTip("Select a saved checkpoint to compare as 'Before'")
         self.compare_combo.addItem("None", "")
         self.compare_combo.currentIndexChanged.connect(self._on_compare_changed)
         bar2.addWidget(self.compare_combo, 1)
 
         self.compare_mode_combo = QComboBox()
-        self.compare_mode_combo.setMinimumWidth(96)
+        self.compare_mode_combo.setMinimumWidth(68)
         self.compare_mode_combo.addItem("Off", "none")
         self.compare_mode_combo.addItem("Ghost", "ghost")
         self.compare_mode_combo.addItem("Split", "split")
-        self.compare_mode_combo.setToolTip("Comparison mode: Off, Ghost wireframe overlay, or Side-by-side Split")
+        self.compare_mode_combo.addItem("Wipe", "wipe")
+        self.compare_mode_combo.setToolTip("Comparison mode: Off, Ghost wireframe, Side-by-side Split, or draggable Wipe slider")
         self.compare_mode_combo.currentIndexChanged.connect(self._on_compare_changed)
         bar2.addWidget(self.compare_mode_combo)
 
+        self.wipe_slider = QSlider(Qt.Orientation.Horizontal)
+        self.wipe_slider.setRange(5, 95)
+        self.wipe_slider.setValue(50)
+        self.wipe_slider.setMinimumWidth(46)
+        self.wipe_slider.setMaximumWidth(78)
+        self.wipe_slider.setToolTip("Before / After wipe divider position")
+        self.wipe_slider.setVisible(False)
+        self.wipe_slider.valueChanged.connect(lambda v: self.viewport.set_compare_wipe_ratio(v / 100.0))
+        bar2.addWidget(self.wipe_slider)
+
+        self.orig_toggle_btn = QPushButton("Show Orig")
+        self.orig_toggle_btn.setObjectName("toolbarBtn")
+        self.orig_toggle_btn.setStyleSheet("padding: 2px 6px; font-size: 7.8pt; min-height: 20px;")
+        self.orig_toggle_btn.setCheckable(True)
+        self.orig_toggle_btn.setToolTip("Quickly toggle between Original baseline and current Refined mesh")
+        self.orig_toggle_btn.toggled.connect(self._on_orig_toggled)
+        bar2.addWidget(self.orig_toggle_btn)
+
         bar2.addWidget(_make_separator())
 
-        ref_lbl = QLabel("Ref Overlay:")
+        ref_lbl = QLabel("Ref:")
         ref_lbl.setObjectName("secondary")
         bar2.addWidget(ref_lbl)
         self.ref_combo = QComboBox()
-        self.ref_combo.setMinimumWidth(105)
-        self.ref_combo.setMaximumWidth(200)
+        self.ref_combo.setMinimumWidth(75)
+        self.ref_combo.setMaximumWidth(140)
         self.ref_combo.setToolTip("Overlay a processed project reference image over the viewport")
         self.ref_combo.addItem("None", "")
         self.ref_combo.currentIndexChanged.connect(self._on_ref_changed)
@@ -166,15 +200,15 @@ class ViewportPanel(QFrame):
         self.ref_opacity = QSlider(Qt.Orientation.Horizontal)
         self.ref_opacity.setRange(5, 100)
         self.ref_opacity.setValue(35)
-        self.ref_opacity.setMinimumWidth(68)
-        self.ref_opacity.setMaximumWidth(110)
+        self.ref_opacity.setMinimumWidth(42)
+        self.ref_opacity.setMaximumWidth(76)
         self.ref_opacity.setToolTip("Reference overlay opacity")
         self.ref_opacity.valueChanged.connect(self._on_opacity_changed)
         bar2.addWidget(self.ref_opacity)
 
         self.ref_opacity_lbl = QLabel("35%")
         self.ref_opacity_lbl.setObjectName("muted")
-        self.ref_opacity_lbl.setMinimumWidth(30)
+        self.ref_opacity_lbl.setMinimumWidth(28)
         bar2.addWidget(self.ref_opacity_lbl)
 
         bar2.addStretch(0)
@@ -269,9 +303,30 @@ class ViewportPanel(QFrame):
         self.act_grid_below.toggled.connect(self.grid_below_chk.setChecked)
         bar3.addWidget(self.grid_below_chk)
 
+        bar3.addWidget(_make_separator())
+
+        self.ov_defects_chk = QCheckBox("Defects")
+        self.ov_defects_chk.setChecked(True)
+        self.ov_defects_chk.setToolTip("Show 3D defect region bounding boxes")
+        self.ov_defects_chk.toggled.connect(lambda c: self.viewport.set_overlay_visibility(show_defects=c))
+        bar3.addWidget(self.ov_defects_chk)
+
+        self.ov_protected_chk = QCheckBox("Prot")
+        self.ov_protected_chk.setChecked(True)
+        self.ov_protected_chk.setToolTip("Show 3D protected/locked region boxes (blue)")
+        self.ov_protected_chk.toggled.connect(lambda c: self.viewport.set_overlay_visibility(show_protected=c))
+        bar3.addWidget(self.ov_protected_chk)
+
+        self.ov_target_chk = QCheckBox("Tgt")
+        self.ov_target_chk.setChecked(True)
+        self.ov_target_chk.setToolTip("Show active repair target highlight (teal)")
+        self.ov_target_chk.toggled.connect(lambda c: self.viewport.set_overlay_visibility(show_target=c))
+        bar3.addWidget(self.ov_target_chk)
+
         bar3.addStretch(1)
-        self.studio_preview_btn = QPushButton("Blender Preview")
+        self.studio_preview_btn = QPushButton("EEVEE")
         self.studio_preview_btn.setObjectName("toolbarBtn")
+        self.studio_preview_btn.setStyleSheet("padding: 2px 7px; font-size: 7.8pt; min-height: 20px;")
         self.studio_preview_btn.setToolTip("Render an on-demand Blender 5.2 EEVEE studio preview (separate from OpenGL viewport)")
         self.studio_preview_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.studio_preview_btn.clicked.connect(self.studio_preview_requested.emit)
@@ -302,6 +357,10 @@ class ViewportPanel(QFrame):
         exp = val / 100.0
         self.exposure_val_lbl.setText(f"{exp:.2f}×")
         self.viewport.set_exposure(exp)
+
+    def _on_orig_toggled(self, checked: bool) -> None:
+        self.orig_toggle_btn.setText("Show Refined" if checked else "Show Orig")
+        self.toggle_original_requested.emit(checked)
 
     def set_project(self, project: ProjectManager | None) -> None:
         self._project = project
@@ -341,6 +400,16 @@ class ViewportPanel(QFrame):
                 self.compare_combo.setCurrentIndex(idx)
         self.compare_combo.blockSignals(False)
 
+    def set_direct_compare_mode(self, mode: str) -> None:
+        """Update comparison dropdown/slider UI without clearing a direct loaded compare mesh."""
+        idx = self.compare_mode_combo.findData(mode)
+        if idx >= 0:
+            self.compare_mode_combo.blockSignals(True)
+            self.compare_mode_combo.setCurrentIndex(idx)
+            self.compare_mode_combo.blockSignals(False)
+        self.wipe_slider.setVisible(mode == "wipe")
+        self.viewport.set_compare_mode(mode)  # type: ignore[arg-type]
+
     def set_compare_checkpoint(self, glb_path: str) -> None:
         idx = self.compare_combo.findData(glb_path)
         if idx >= 0:
@@ -352,6 +421,7 @@ class ViewportPanel(QFrame):
     def _on_compare_changed(self) -> None:
         glb_path = str(self.compare_combo.currentData() or "")
         mode = str(self.compare_mode_combo.currentData() or "none")
+        self.wipe_slider.setVisible(mode == "wipe")
         if not glb_path or mode == "none":
             self.viewport.set_compare_mode("none")
             self.viewport.load_compare_model_async(None)

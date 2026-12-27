@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 from forge3d.config.logging_setup import get_ui_log_handler
 from forge3d.core.models import CheckpointRecord, HardwareSnapshot, OperationRecord
 from forge3d.ui.theme import ACCENT_EMERALD, ACCENT_TEAL, ERR_CRIMSON, TEXT_SECONDARY, WARN_AMBER
+from forge3d.ui.widgets.refinement_timeline_widget import RefinementTimelineWidget
 
 
 class BottomPanel(QFrame):
@@ -42,10 +43,12 @@ class BottomPanel(QFrame):
         root.setContentsMargins(6, 4, 6, 4)
 
         self.tabs = QTabWidget()
+        self.refine_timeline = RefinementTimelineWidget()
         self.tabs.addTab(self._build_jobs_tab(), "Jobs && History")
         self.tabs.addTab(self._build_checkpoints_tab(), "Checkpoints")
         self.tabs.addTab(self._build_console_tab(), "Console Logs")
         self.tabs.addTab(self._build_hardware_tab(), "Hardware && VRAM")
+        self.tabs.addTab(self.refine_timeline, "Refine History")
         root.addWidget(self.tabs)
 
         # Replay recent log entries into console

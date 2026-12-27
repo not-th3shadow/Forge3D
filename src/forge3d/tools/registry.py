@@ -37,6 +37,25 @@ class ImportGeneratedAssetParams(BaseModel):
     location_offset: list[float] | None = None
 
 
+class GetCollectionFingerprintParams(BaseModel):
+    collection_name: str = "Forge3D_Refined"
+
+
+class SyncRefinedCollectionParams(BaseModel):
+    path: str = Field(min_length=1)
+    collection_name: str = "Forge3D_Refined"
+    assign_clay_material: bool = False
+    preserve_transforms: bool = True
+    hide_generated: bool = False
+
+
+class ExportCollectionGlbParams(BaseModel):
+    path: str = Field(min_length=1)
+    collection_name: str = "Forge3D_Refined"
+    apply_modifiers: bool = True
+    export_normals: bool = True
+
+
 class RenderOrthoRefsParams(BaseModel):
     output_dir: str = Field(min_length=1)
     resolution: int = Field(default=1024, ge=256, le=2048)
@@ -561,6 +580,27 @@ def build_default_tool_registry() -> ToolRegistry:
             description="Falloff-weighted Laplacian smoothing inside a region to flatten bulges and local noise.",
             phase_target="Phase 4",
             params_model=SmoothRegionParams,
+        ),
+        ToolDefinition(
+            name="get_collection_fingerprint",
+            category=ToolCategory.PROJECT,
+            description="Compute a fast O(V) content fingerprint for a Blender collection (manual-edit detection).",
+            phase_target="Phase 4D",
+            params_model=GetCollectionFingerprintParams,
+        ),
+        ToolDefinition(
+            name="sync_refined_collection",
+            category=ToolCategory.PROJECT,
+            description="Non-destructively sync accepted refined mesh into Forge3D_Refined without touching Forge3D_Generated or user objects.",
+            phase_target="Phase 4D",
+            params_model=SyncRefinedCollectionParams,
+        ),
+        ToolDefinition(
+            name="export_collection_glb",
+            category=ToolCategory.PROJECT,
+            description="Export only meshes inside the specified Blender collection (e.g., Forge3D_Refined) to GLB.",
+            phase_target="Phase 4D",
+            params_model=ExportCollectionGlbParams,
         ),
         ToolDefinition(
             name="shutdown",

@@ -12,6 +12,7 @@ from typing import Any, Callable
 from forge3d.blender.bridge import BlenderBridge
 from forge3d.core.database import ProjectDatabase
 from forge3d.core.models import BlenderMode, utc_now_iso
+from forge3d.diagnostics.profiler import StageProfiler
 from forge3d.inspection.comparison import compare_references_to_renders
 from forge3d.inspection.geometry import GeometryCheckConfig, inspect_mesh_geometry
 from forge3d.inspection.renderer import (
@@ -157,6 +158,10 @@ class RepairTransaction:
         dry_run_no_commit: bool = False,
         preserve_candidate_glb: bool = False,
         geo_config: GeometryCheckConfig | None = None,
+        render_bridge: BlenderBridge | None = None,
+        shared_pre_ckpt: Path | None = None,
+        profiler: StageProfiler | None = None,
+        known_aligned_camera: bool = False,
     ) -> None:
         self.bridge = bridge
         self.blender_executable = blender_executable
@@ -185,6 +190,10 @@ class RepairTransaction:
         self.dry_run_no_commit = dry_run_no_commit
         self.preserve_candidate_glb = preserve_candidate_glb
         self.geo_config = geo_config or GeometryCheckConfig()
+        self.render_bridge = render_bridge
+        self.shared_pre_ckpt = shared_pre_ckpt
+        self.profiler = profiler
+        self.known_aligned_camera = known_aligned_camera
         self.tool_result: dict[str, Any] = {}
         self.heatmap_samples: list[list[float]] = []
         self.saved_candidate_glb_path: Path | None = None
@@ -283,22 +292,39 @@ class RepairTransaction:
 
         # Ensure Blender holds the exact last accepted mesh before saving pre-checkpoint
         try:
-            self.bridge.execute_tool("reset_scene", {}, timeout=30.0)
-            self.bridge.execute_tool(
-                "import_model",
-                {
-                    "path": str(self.sandbox.accepted_glb_path),
-                    "merge_vertices": True,
-                    "import_shading": "NORMALS",
-                },
-                timeout=60.0,
-            )
-            self.bridge.execute_tool(
-                "save_checkpoint",
-                {"path": str(pre_ckpt), "preview_glb_path": ""},
-                timeout=60.0,
-            )
-            self.sandbox.set_base_blend(pre_ckpt)
+            if self.shared_pre_ckpt is not None and self.dry_run_no_commit and self.shared_pre_ckpt.exists():
+                pre_ckpt = self.shared_pre_ckpt
+                self.step.pre_checkpoint_path = str(pre_ckpt)
+                self.bridge.execute_tool("reset_scene", {}, timeout=30.0)
+                self.bridge.execute_tool(
+                    "import_model",
+                    {
+                        "path": str(self.sandbox.accepted_glb_path),
+                        "merge_vertices": True,
+                        "import_shading": "NORMALS",
+                    },
+                    timeout=60.0,
+                )
+            else:
+                self.bridge.execute_tool("reset_scene", {}, timeout=30.0)
+                self.bridge.execute_tool(
+                    "import_model",
+                    {
+                        "path": str(self.sandbox.accepted_glb_path),
+                        "merge_vertices": True,
+                        "import_shading": "NORMALS",
+                    },
+                    timeout=60.0,
+                )
+                ckpt_t0 = time.monotonic()
+                self.bridge.execute_tool(
+                    "save_checkpoint",
+                    {"path": str(pre_ckpt), "preview_glb_path": ""},
+                    timeout=60.0,
+                )
+                if self.profiler is not None:
+                    self.profiler.record("checkpoint_persistence", (time.monotonic() - ckpt_t0) * 1000.0)
+                self.sandbox.set_base_blend(pre_ckpt)
         except Exception as exc:
             self._rollback(pre_ckpt, f"pre_checkpoint_failed:{exc}", "error")
             return self.step, None
@@ -340,16 +366,20 @@ class RepairTransaction:
             # Preserve source GLB normal-attribute contract so meshes without NORMAL attrs
             # (e.g., raw Hunyuan3D GLBs) do not bloat 4.6x with fabricated per-corner flat normals.
             export_normals = bool(self.original_geo.has_vertex_normals_attr)
+            io_t0 = time.monotonic()
             self.bridge.execute_tool(
                 "export_glb",
                 {"path": str(cand_glb), "apply_modifiers": True, "export_normals": export_normals},
                 timeout=60.0,
             )
-            self.bridge.execute_tool(
-                "export_blend",
-                {"path": str(cand_blend)},
-                timeout=60.0,
-            )
+            if not self.dry_run_no_commit:
+                self.bridge.execute_tool(
+                    "export_blend",
+                    {"path": str(cand_blend)},
+                    timeout=60.0,
+                )
+            if self.profiler is not None:
+                self.profiler.record("mesh_import_export", (time.monotonic() - io_t0) * 1000.0)
             self.step.operation_ms = round((time.monotonic() - op_t0) * 1000.0, 2)
         except InterruptedError as exc:
             self.step.operation_ms = round((time.monotonic() - op_t0) * 1000.0, 2)
@@ -386,6 +416,50 @@ class RepairTransaction:
             self.step.eval_ms = round((time.monotonic() - eval_t0) * 1000.0, 2)
             self._rollback(pre_ckpt, f"reinspect_geometry_failed:{exc}", "error")
             return self.step, None
+        if self.profiler is not None:
+            self.profiler.record("geometric_analysis", (time.monotonic() - eval_t0) * 1000.0)
+
+        # Early rejection BEFORE expensive multi-view rendering when mandatory geometry/deformation gates already fail
+        if self.dry_run_no_commit and self.proposal.operation_name == "deform_localized_region":
+            early_reasons: list[str] = []
+            tr = self.tool_result or {}
+            if "moved_vertex_count" in tr and int(tr.get("moved_vertex_count", 0)) == 0:
+                early_reasons.append("early_reject:no_vertices_moved")
+            if int(tr.get("inverted_faces_count", 0)) > 0:
+                early_reasons.append(f"no_triangle_inversion:triangle inversion ({int(tr['inverted_faces_count'])})")
+            if int(tr.get("collapsed_faces_count", 0)) > 0:
+                early_reasons.append(f"no_triangle_inversion:collapsed ({int(tr['collapsed_faces_count'])})")
+            if float(tr.get("max_edge_stretch_ratio", 1.0)) > 2.5:
+                early_reasons.append(f"edge_distortion_within_bounds:stretch={float(tr['max_edge_stretch_ratio']):.2f}>2.5")
+            if float(tr.get("min_edge_shrink_ratio", 1.0)) < 0.35:
+                early_reasons.append(f"edge_distortion_within_bounds:shrink={float(tr['min_edge_shrink_ratio']):.2f}<0.35")
+            if self.after_geo.invalid_coordinate_count > 0:
+                early_reasons.append("no_invalid_coordinates:NaN/Inf")
+            bnm = self.before_geo.geometric_non_manifold_edge_count if self.before_geo.geometric_vertex_count > 0 else self.before_geo.non_manifold_edge_count
+            anm = self.after_geo.geometric_non_manifold_edge_count if self.after_geo.geometric_vertex_count > 0 else self.after_geo.non_manifold_edge_count
+            if anm > bnm:
+                early_reasons.append(f"no_non_manifold_regression:{bnm}->{anm}")
+            if early_reasons:
+                self.step.verdict = "rejected"
+                self.step.outcome = RepairOutcome.REJECTED
+                self.step.rejection_reasons = early_reasons
+                self.step.eval_ms = round((time.monotonic() - eval_t0) * 1000.0, 2)
+                self.verdict = AcceptanceVerdict(
+                    accepted=False,
+                    outcome=RepairOutcome.REJECTED,
+                    rejection_reasons=early_reasons,
+                    deformation_metrics={
+                        "inverted_face_count": int(tr.get("inverted_faces_count", 0)),
+                        "collapsed_face_count": int(tr.get("collapsed_faces_count", 0)),
+                        "max_edge_stretch": float(tr.get("max_edge_stretch_ratio", 1.0)),
+                        "min_edge_shrink": float(tr.get("min_edge_shrink_ratio", 1.0)),
+                    },
+                )
+                if self.candidate_dir is not None:
+                    self.sandbox.cleanup_candidate_dir(self.candidate_dir)
+                self.sandbox.update_journal(active_tx_state="", active_step_id="", active_candidate_dir="")
+                _persist_step(self.db, self.step)
+                return self.step, self.verdict
 
         need_renders = bool(self.reference_paths) and not self.skip_post_render
         before_sils: dict[str, Path] | None = None
@@ -409,12 +483,19 @@ class RepairTransaction:
                     self.sandbox.renders_dir / f"step_{self.step_index:03d}",
                     config=rcfg,
                     cancel_event=self.cancel_event,
+                    render_bridge=self.render_bridge,
                 )
+                if self.profiler is not None:
+                    self.profiler.record("rendering", (time.monotonic() - ren_t0) * 1000.0)
+                cmp_t0 = time.monotonic()
                 self.after_comp = compare_references_to_renders(
                     self.reference_paths,
                     self.after_renders.files,
                     self.candidate_dir / "overlays",
+                    known_aligned_camera=self.known_aligned_camera,
                 )
+                if self.profiler is not None:
+                    self.profiler.record("evaluation", (time.monotonic() - cmp_t0) * 1000.0)
                 if self.before_renders is not None:
                     before_sils = {
                         v: p
@@ -550,6 +631,8 @@ class RepairTransaction:
             ),
         )
         self.step.eval_ms = round((time.monotonic() - eval_core_t0) * 1000.0, 2)
+        if self.profiler is not None:
+            self.profiler.record("evaluation", self.step.eval_ms)
         self.step.outcome = self.verdict.outcome
         self.step.residual_analysis = (
             self.verdict.residual_analysis.model_dump() if self.verdict.residual_analysis is not None else {}

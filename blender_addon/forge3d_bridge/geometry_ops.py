@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from array import array
 from collections import deque
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -239,6 +241,15 @@ def reset_scene() -> dict[str, Any]:
     for mat in list(bpy.data.materials):
         if mat.users == 0:
             bpy.data.materials.remove(mat)
+    for img in list(bpy.data.images):
+        if img.users == 0:
+            bpy.data.images.remove(img)
+    for cam in list(bpy.data.cameras):
+        if cam.users == 0:
+            bpy.data.cameras.remove(cam)
+    for lt in list(bpy.data.lights):
+        if lt.users == 0:
+            bpy.data.lights.remove(lt)
     return {"cleared": True, **inspect_scene_mesh_stats()}
 
 
@@ -488,6 +499,222 @@ def import_generated_asset(
         "imported_objects": imported_names,
         "preserved_existing_count": len(before_objs),
         "stats": inspect_scene_mesh_stats(),
+    }
+
+
+def _get_collection_mesh_objects(collection_name: str) -> list[bpy.types.Object]:
+    col = bpy.data.collections.get(collection_name)
+    if col is None:
+        return []
+    return sorted([obj for obj in col.all_objects if obj.type == "MESH"], key=lambda o: o.name)
+
+
+def _compute_collection_fingerprint(collection_name: str = "Forge3D_Refined") -> dict[str, Any]:
+    """Compute a fast O(V) deterministic fingerprint for a Blender collection (pure stdlib + bpy)."""
+    col = bpy.data.collections.get(collection_name)
+    if col is None:
+        return {
+            "exists": False,
+            "collection": collection_name,
+            "object_count": 0,
+            "object_names": [],
+            "vertex_count": 0,
+            "face_count": 0,
+            "material_names": [],
+            "uv_layers": [],
+            "has_custom_normals": False,
+            "bounds_min": [0.0, 0.0, 0.0],
+            "bounds_max": [0.0, 0.0, 0.0],
+            "fingerprint": "",
+        }
+
+    meshes = _get_collection_mesh_objects(collection_name)
+    h = hashlib.sha256()
+    total_v = 0
+    total_f = 0
+    mats: set[str] = set()
+    uvs: set[str] = set()
+    has_custom_n = False
+    min_v = Vector((float("inf"), float("inf"), float("inf")))
+    max_v = Vector((float("-inf"), float("-inf"), float("-inf")))
+
+    for obj in meshes:
+        me = obj.data
+        nv = len(me.vertices)
+        nf = len(me.polygons)
+        total_v += nv
+        total_f += nf
+        obj_mats = [s.material.name for s in obj.material_slots if s.material]
+        obj_uvs = [uv.name for uv in me.uv_layers]
+        mats.update(obj_mats)
+        uvs.update(obj_uvs)
+        if getattr(me, "has_custom_normals", False):
+            has_custom_n = True
+
+        # Header metadata + world transform (rounded to 1e-4 so tiny float jitter stays stable)
+        mat_vals = [round(float(x), 4) for row in obj.matrix_world for x in row]
+        h.update(f"OBJ|{obj.name}|{nv}|{nf}|{obj_mats}|{obj_uvs}|{mat_vals}|".encode("utf-8"))
+
+        # Fast O(V) vertex buffer digest quantized to 1e-4 using stdlib array + struct bytes
+        if nv > 0:
+            buf = array("f", [0.0]) * (nv * 3)
+            me.vertices.foreach_get("co", buf)
+            # Sample deterministically if massive, always hashing count + quantized values cleanly
+            q = array("i", (int(round(c * 10000.0)) for c in buf))
+            h.update(q.tobytes())
+
+        for corner in obj.bound_box:
+            wc = obj.matrix_world @ Vector(corner)
+            min_v.x = min(min_v.x, wc.x)
+            min_v.y = min(min_v.y, wc.y)
+            min_v.z = min(min_v.z, wc.z)
+            max_v.x = max(max_v.x, wc.x)
+            max_v.y = max(max_v.y, wc.y)
+            max_v.z = max(max_v.z, wc.z)
+
+    if not meshes or min_v.x == float("inf"):
+        bmin, bmax = [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+    else:
+        bmin = [round(min_v.x, 5), round(min_v.y, 5), round(min_v.z, 5)]
+        bmax = [round(max_v.x, 5), round(max_v.y, 5), round(max_v.z, 5)]
+
+    return {
+        "exists": True,
+        "collection": collection_name,
+        "object_count": len(meshes),
+        "object_names": [o.name for o in meshes],
+        "vertex_count": total_v,
+        "face_count": total_f,
+        "material_names": sorted(mats),
+        "uv_layers": sorted(uvs),
+        "has_custom_normals": has_custom_n,
+        "bounds_min": bmin,
+        "bounds_max": bmax,
+        "fingerprint": h.hexdigest()[:32] if meshes else "empty",
+    }
+
+
+def get_collection_fingerprint(collection_name: str = "Forge3D_Refined") -> dict[str, Any]:
+    """Return a deterministic content fingerprint for ``collection_name`` (read-only)."""
+    return _compute_collection_fingerprint(collection_name)
+
+
+def sync_refined_collection(
+    path: str,
+    collection_name: str = "Forge3D_Refined",
+    assign_clay_material: bool = False,
+    preserve_transforms: bool = True,
+    hide_generated: bool = False,
+) -> dict[str, Any]:
+    """Non-destructively replace ONLY objects inside ``Forge3D_Refined``.
+
+    Preserves ``Forge3D_Generated`` and all unrelated user collections/objects untouched.
+    """
+    src = Path(path).resolve()
+    if not src.exists():
+        raise FileNotFoundError(f"Refined model file not found: {src}")
+
+    ensure_object_mode()
+    col = bpy.data.collections.get(collection_name)
+    saved_root_matrix = None
+    if col is not None:
+        existing_meshes = _get_collection_mesh_objects(collection_name)
+        if preserve_transforms and existing_meshes:
+            root_obj = next((o for o in existing_meshes if o.parent is None), existing_meshes[0])
+            saved_root_matrix = root_obj.matrix_world.copy()
+        for obj in list(col.objects):
+            bpy.data.objects.remove(obj, do_unlink=True)
+        for me in list(bpy.data.meshes):
+            if me.users == 0:
+                bpy.data.meshes.remove(me)
+    else:
+        col = bpy.data.collections.new(collection_name)
+        bpy.context.scene.collection.children.link(col)
+
+    before_objs = set(bpy.data.objects)
+    ext = src.suffix.lower()
+    if ext in (".glb", ".gltf"):
+        bpy.ops.import_scene.gltf(filepath=str(src), merge_vertices=True, import_shading="NORMALS")
+    elif ext == ".obj":
+        bpy.ops.wm.obj_import(filepath=str(src))
+    elif ext == ".stl":
+        bpy.ops.wm.stl_import(filepath=str(src))
+    else:
+        raise ValueError(f"Unsupported refined model format: {ext}")
+
+    new_objs = [obj for obj in bpy.data.objects if obj not in before_objs]
+    clay_mat = None
+    if assign_clay_material:
+        clay_mat = get_or_create_pbr_material(
+            "Mat_Forge3D_RefinedClay",
+            base_color=(0.66, 0.72, 0.70, 1.0),
+            metallic=0.0,
+            roughness=0.48,
+            alpha=1.0,
+        )
+
+    imported_names: list[str] = []
+    for obj in new_objs:
+        for existing_col in list(obj.users_collection):
+            existing_col.objects.unlink(obj)
+        col.objects.link(obj)
+        if saved_root_matrix is not None and obj.parent is None and obj.type == "MESH":
+            obj.matrix_world = saved_root_matrix.copy()
+        if obj.type == "MESH" and clay_mat is not None and len(obj.data.materials) == 0:
+            obj.data.materials.append(clay_mat)
+        imported_names.append(obj.name)
+
+    if hide_generated:
+        gen_col = bpy.data.collections.get("Forge3D_Generated")
+        if gen_col is not None:
+            gen_col.hide_viewport = True
+
+    fp_info = _compute_collection_fingerprint(collection_name)
+    return {
+        "imported_path": str(src),
+        "collection": collection_name,
+        "imported_objects": imported_names,
+        "fingerprint": fp_info,
+        "stats": inspect_scene_mesh_stats(),
+        "limitations": [
+            "Modifiers are applied on GLB round-trip export.",
+            "Custom non-Principled shader node trees are not preserved in GLB.",
+        ],
+    }
+
+
+def export_collection_glb(
+    path: str,
+    collection_name: str = "Forge3D_Refined",
+    apply_modifiers: bool = True,
+    export_normals: bool = True,
+) -> dict[str, Any]:
+    """Export ONLY mesh objects in ``collection_name`` (or all scene meshes if empty) as GLB."""
+    out = Path(path).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ensure_object_mode()
+    deselect_all()
+    meshes = _get_collection_mesh_objects(collection_name) if collection_name else get_mesh_objects()
+    if not meshes:
+        raise ValueError(f"No mesh objects found in collection '{collection_name or '<scene>'}'.")
+    for obj in meshes:
+        obj.select_set(True)
+    bpy.context.view_layer.objects.active = meshes[0]
+    bpy.ops.export_scene.gltf(
+        filepath=str(out),
+        export_format="GLB",
+        use_selection=True,
+        export_apply=bool(apply_modifiers),
+        export_yup=True,
+        export_normals=bool(export_normals),
+        export_materials="EXPORT",
+    )
+    return {
+        "path": str(out),
+        "collection": collection_name,
+        "size_bytes": out.stat().st_size if out.exists() else 0,
+        "object_count": len(meshes),
+        "export_normals": bool(export_normals),
     }
 
 

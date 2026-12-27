@@ -63,16 +63,21 @@ def compute_alignment(
 ) -> tuple[list[float], list[float]]:
     """Map a generated component onto its region: returns (scale_xyz, offset_xyz).
 
-    ``final_pos = scale * vertex + offset`` with per-axis scale = (region_size × overlap_scale) /
-    component_size and offset chosen so the scaled component's center lands on the region center.
-    Degenerate axes (zero-size component or region) fall back to scale 1.0 for that axis.
+    ``final_pos = scale * R(v) + offset`` where ``R`` is the glTF Y-up → Blender Z-up rotation
+    ``(x, y, z) → (x, -z, y)`` — generated GLBs are written by trimesh in the glTF convention while
+    region bounds live in the Blender scene frame. Per-axis scale = (region_size × overlap_scale) /
+    component extent along that Blender axis; offset lands the rotated component's center on the
+    region center. Degenerate axes (zero-size component or region) fall back to scale 1.0.
     """
     import trimesh
 
     comp = trimesh.load(str(component_glb), process=False)
     lo, hi = comp.bounds
-    comp_size = [float(hi[i] - lo[i]) for i in range(3)]
-    comp_center = [(lo[i] + hi[i]) / 2.0 for i in range(3)]
+    # glTF Y-up → Blender Z-up: blender_x = x, blender_y = -z, blender_z = y
+    bl_lo = [float(lo[0]), float(-hi[2]), float(lo[1])]
+    bl_hi = [float(hi[0]), float(-lo[2]), float(hi[1])]
+    comp_size = [bl_hi[i] - bl_lo[i] for i in range(3)]
+    comp_center = [(bl_lo[i] + bl_hi[i]) / 2.0 for i in range(3)]
 
     scale: list[float] = []
     offset: list[float] = []

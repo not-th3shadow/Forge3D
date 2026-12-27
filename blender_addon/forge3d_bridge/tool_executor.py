@@ -70,6 +70,14 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         bool(p.get("apply_modifiers", True)),
         bool(p.get("export_normals", True)),
     ),
+    "stitch_component": lambda p: repair_ops.stitch_component(
+        str(p.get("component_glb_path", "")),
+        p.get("scale"),
+        p.get("offset"),
+        str(p.get("object_label", "")),
+        bool(p.get("blend_seams", True)),
+        str(p.get("target_object_name", "")),
+    ),
     "create_asymmetric_test_asset": lambda p: asymmetric_test_asset.create_asymmetric_test_asset(),
     "render_orthographic_references": lambda p: asymmetric_test_asset.render_orthographic_references(
         p["output_dir"],

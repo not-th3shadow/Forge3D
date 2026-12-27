@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from pathlib import Path
 from typing import Any
 
 import bmesh
@@ -38,16 +39,23 @@ def _target_mesh_objects(object_name: str = "") -> list[bpy.types.Object]:
 
 
 def _world_aabb(obj: bpy.types.Object) -> tuple[Vector, Vector]:
+    """World-space AABB computed from actual vertex coordinates.
+
+    ``obj.bound_box`` is a lazily-updated cache that can be stale right after bmesh writes +
+    ``data.update()`` (no depsgraph re-evaluation yet), so walk the mesh directly.
+    """
     mn = Vector((float("inf"), float("inf"), float("inf")))
     mx = Vector((float("-inf"), float("-inf"), float("-inf")))
-    for corner in obj.bound_box:
-        wc = obj.matrix_world @ Vector(corner)
-        mn.x = min(mn.x, wc.x)
-        mn.y = min(mn.y, wc.y)
-        mn.z = min(mn.z, wc.z)
-        mx.x = max(mx.x, wc.x)
-        mx.y = max(mx.y, wc.y)
-        mx.z = max(mx.z, wc.z)
+    mw = obj.matrix_world
+    if obj.type == "MESH" and len(obj.data.vertices):
+        for v in obj.data.vertices:
+            wc = mw @ v.co
+            mn.x = min(mn.x, wc.x)
+            mn.y = min(mn.y, wc.y)
+            mn.z = min(mn.z, wc.z)
+            mx.x = max(mx.x, wc.x)
+            mx.y = max(mx.y, wc.y)
+            mx.z = max(mx.z, wc.z)
     if not math.isfinite(mn.x):
         return Vector((0.0, 0.0, 0.0)), Vector((0.0, 0.0, 0.0))
     return mn, mx
@@ -1225,3 +1233,200 @@ def clean_boolean_residual_fragments(
         "skipped_reasons": skipped,
         "stats": inspect_scene_mesh_stats(),
     }
+
+
+def stitch_component(
+    component_glb_path: str = "",
+    scale: list[float] | None = None,
+    offset: list[float] | None = None,
+    object_label: str = "",
+    blend_seams: bool = True,
+    target_object_name: str = "",
+) -> dict[str, Any]:
+    """Phase 4.5: import a generated regional component and boolean-UNION it onto the primary asset.
+
+    Pipeline: import GLB/OBJ/STL → rename to ``Forge3D_Component_<label>`` → bake the per-axis
+    ``final = scale * vertex + offset`` transform into mesh data → join multi-object imports →
+    weld glTF split corners on both sides → BOOLEAN UNION (EXACT, FLOAT fallback) onto the target
+    → drop empty targets and temp component objects → optional seam cleanup that only removes
+    detached fragments inside the component's own bounds.
+
+    ``scale``/``offset`` are 3-vectors computed host-side by ``compute_alignment`` in the Blender
+    frame: ``final_pos = scale * R(v) + offset``, where ``R`` is the glTF Y-up → Z-up rotation the
+    importer applies (wherever it lives — vertex data or node matrix; both layouts are handled).
+    """
+    ensure_object_mode()
+
+    src = Path(str(component_glb_path)).resolve() if component_glb_path else None
+    if src is None or not src.exists():
+        raise FileNotFoundError(f"Component model file not found: {component_glb_path}")
+    ext = src.suffix.lower()
+    if ext not in (".glb", ".gltf", ".obj", ".stl"):
+        raise ValueError(f"Unsupported component format: {ext}")
+
+    scale_vec = Vector(scale) if scale and len(scale) == 3 else Vector((1.0, 1.0, 1.0))
+    offset_vec = Vector(offset) if offset and len(offset) == 3 else Vector((0.0, 0.0, 0.0))
+
+    before_objs = set(bpy.data.objects)
+    if ext in (".glb", ".gltf"):
+        bpy.ops.import_scene.gltf(filepath=str(src))
+    elif ext == ".obj":
+        bpy.ops.wm.obj_import(filepath=str(src))
+    else:
+        bpy.ops.wm.stl_import(filepath=str(src))
+
+    comp_objs = [o for o in bpy.data.objects if o not in before_objs and o.type == "MESH"]
+    if not comp_objs:
+        raise RuntimeError(f"Component import produced no mesh objects: {src}")
+
+    label = str(object_label).strip() or "component"
+    base_name = f"Forge3D_Component_{label}"
+    renamed: list[str] = []
+    for idx, obj in enumerate(comp_objs):
+        name = base_name if idx == 0 else f"{base_name}_{idx:02d}"
+        unique = name
+        counter = 1
+        while bpy.data.objects.get(unique) is not None and bpy.data.objects[unique] != obj:
+            unique = f"{name}_{counter:02d}"
+            counter += 1
+        obj.name = unique
+        renamed.append(obj.name)
+
+    scale_mat = Matrix(
+        (
+            (scale_vec.x, 0.0, 0.0, 0.0),
+            (0.0, scale_vec.y, 0.0, 0.0),
+            (0.0, 0.0, scale_vec.z, 0.0),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+    )
+    for obj in comp_objs:
+        # Bake ``T @ S @ mw`` into LOCAL mesh data and flatten the object matrix. ``mw`` is the
+        # glTF importer's own transform (Y-up→Z-up rotation lives either baked into vertex data
+        # with an identity matrix — Blender 5.x behavior — or in the node matrix). Folding it in
+        # makes world placement exactly ``scale * R(v) + offset`` for both layouts without ever
+        # double-applying the rotation.
+        xform = Matrix.Translation(offset_vec) @ scale_mat @ obj.matrix_world
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(obj.data)
+            bm.transform(xform)
+            bm.to_mesh(obj.data)
+            obj.data.update()
+        finally:
+            bm.free()
+        obj.matrix_world = Matrix.Identity(4)
+
+    if len(comp_objs) > 1:
+        deselect_all()
+        comp_objs[0].select_set(True)
+        for obj in comp_objs[1:]:
+            obj.select_set(True)
+        bpy.context.view_layer.objects.active = comp_objs[0]
+        bpy.ops.object.join()
+        component_obj = comp_objs[0]
+    else:
+        component_obj = comp_objs[0]
+
+    # Resolve the primary target: explicit name, else the largest non-component mesh.
+    comp_names = {o.name for o in comp_objs} | {component_obj.name}
+    if target_object_name:
+        target = bpy.data.objects.get(target_object_name)
+        if target is None or target.type != "MESH":
+            _remove_object(component_obj)
+            raise ValueError(f"Mesh object '{target_object_name}' not found.")
+    else:
+        candidates = [o for o in get_mesh_objects() if o.name not in comp_names]
+        if not candidates:
+            _remove_object(component_obj)
+            raise ValueError("No primary mesh object found to stitch onto.")
+
+        def _aabb_volume(obj: bpy.types.Object) -> float:
+            # World-space bounding volume — vertex counts tie between primitives (cube vs cube).
+            mn, mx = _world_aabb(obj)
+            return (mx.x - mn.x) * (mx.y - mn.y) * (mx.z - mn.z)
+
+        target = max(candidates, key=_aabb_volume)
+
+    comp_min, comp_max = _world_aabb(component_obj)
+    # Target bounds must be captured PRE-union: after the boolean merges both shells into the
+    # target mesh its AABB swallows the component and every overlap test trivially passes.
+    tgt_min, tgt_max = _world_aabb(target)
+
+    # Weld glTF split corners on both sides so UNION sees closed manifolds.
+    pre_welded: list[str] = []
+    for obj in [component_obj, target]:
+        if _weld_gltf_split_corners_if_closed(obj, dist=1e-6):
+            pre_welded.append(obj.name)
+
+    mod = target.modifiers.new(name="ForgeBooleanStitch", type="BOOLEAN")
+    mod.operation = "UNION"
+    mod.object = component_obj
+    try:
+        mod.solver = "EXACT"
+    except Exception:
+        mod.solver = "FLOAT"
+    solver_used = str(mod.solver)
+    apply_modifier(target, mod.name)
+
+    # Weld exact duplicates left along the boolean seam so the union counts as one solid.
+    if not target.modifiers and len(target.data.vertices):
+        weld_bm = bmesh.new()
+        try:
+            weld_bm.from_mesh(target.data)
+            bmesh.ops.remove_doubles(weld_bm, verts=list(weld_bm.verts), dist=1e-6)
+            weld_bm.to_mesh(target.data)
+            target.data.update()
+        finally:
+            weld_bm.free()
+
+    removed_empty = False
+    if len(target.data.polygons) == 0 or len(target.data.vertices) == 0:
+        removed_empty = True
+        me = target.data
+        bpy.data.objects.remove(target, do_unlink=True)
+        if me.users == 0:
+            bpy.data.meshes.remove(me)
+
+    _remove_object(component_obj)
+
+    # Residual fragments only exist where the boolean actually cut geometry: a fully detached
+    # component never intersects the target, so cleanup would false-positive on the whole wing.
+    seam_cleanup: dict[str, Any] | None = None
+    if blend_seams and not removed_empty:
+        if _aabb_intersects(comp_min, comp_max, tgt_min, tgt_max, eps=1e-4):
+            seam_cleanup = clean_boolean_residual_fragments(
+                object_name=target.name,
+                allowed_fragment_bboxes_blender=[
+                    [list(comp_min), list(comp_max)],
+                ],
+                max_fragment_area_ratio=0.25,
+            )
+
+    return {
+        "object_name": target.name,
+        "component_objects": renamed,
+        "component_object_joined": component_obj.name if len(comp_objs) > 1 else "",
+        "scale_applied": [round(float(s), 6) for s in scale_vec],
+        "offset_applied": [round(float(o), 6) for o in offset_vec],
+        "solver": solver_used,
+        "pre_welded_objects": pre_welded,
+        "removed_empty_target": removed_empty,
+        "seam_cleanup": seam_cleanup,
+        "component_bounds_min": [round(float(x), 5) for x in comp_min],
+        "component_bounds_max": [round(float(x), 5) for x in comp_max],
+        "stats": inspect_scene_mesh_stats(),
+    }
+
+
+def _remove_object(obj: bpy.types.Object) -> None:
+    me = obj.data
+    try:
+        bpy.data.objects.remove(obj, do_unlink=True)
+    except Exception:
+        pass
+    if me is not None and getattr(me, "users", 0) == 0:
+        try:
+            bpy.data.meshes.remove(me)
+        except Exception:
+            pass

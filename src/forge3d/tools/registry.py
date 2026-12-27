@@ -37,6 +37,15 @@ class ImportGeneratedAssetParams(BaseModel):
     location_offset: list[float] | None = None
 
 
+class StitchComponentParams(BaseModel):
+    component_glb_path: str = Field(min_length=1)
+    scale: list[float] | None = None
+    offset: list[float] | None = None
+    object_label: str = ""
+    blend_seams: bool = True
+    target_object_name: str = ""
+
+
 class GetCollectionFingerprintParams(BaseModel):
     collection_name: str = "Forge3D_Refined"
 
@@ -580,6 +589,13 @@ def build_default_tool_registry() -> ToolRegistry:
             description="Falloff-weighted Laplacian smoothing inside a region to flatten bulges and local noise.",
             phase_target="Phase 4",
             params_model=SmoothRegionParams,
+        ),
+        ToolDefinition(
+            name="stitch_component",
+            category=ToolCategory.GEOMETRY,
+            description="Phase 4.5: import a generated regional component, apply the alignment transform and boolean-UNION it onto the primary asset with optional seam cleanup.",
+            phase_target="Phase 4.5",
+            params_model=StitchComponentParams,
         ),
         ToolDefinition(
             name="get_collection_fingerprint",

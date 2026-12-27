@@ -100,14 +100,14 @@ def test_compute_alignment_maps_component_onto_region(tmp_path: Path):
         region_size=(1.0, 2.0, 0.5),
         overlap_scale=1.0,
     )
-    # per-axis scale = region_size / comp_size
-    assert scale[0] == pytest.approx(0.5)
-    assert scale[1] == pytest.approx(0.5)
-    assert scale[2] == pytest.approx(0.5)
-    # scaled component center (1, 2, 0.5)*s lands on region center
+    # glTF Y-up box (2, 4, 1) → Blender Z-up extents (2, 1, 4): x=2, y=|z-extent|=1, z=|y-extent|=4
+    assert scale[0] == pytest.approx(0.5)   # 1.0 / 2
+    assert scale[1] == pytest.approx(2.0)   # 2.0 / 1
+    assert scale[2] == pytest.approx(0.125)  # 0.5 / 4
+    # rotated center R@(1, 2, 0.5) = (1, -0.5, 2); scaled center lands on region center
+    comp_center_blender = (1.0, -0.5, 2.0)
     for axis in range(3):
-        comp_center_axis = {0: 1.0, 1: 2.0, 2: 0.5}[axis]
-        assert offset[axis] == pytest.approx((5.0, 6.0, 7.0)[axis] - scale[axis] * comp_center_axis)
+        assert offset[axis] == pytest.approx((5.0, 6.0, 7.0)[axis] - scale[axis] * comp_center_blender[axis])
 
 
 def test_compute_alignment_degenerate_axes_fall_back_to_unit_scale(tmp_path: Path):

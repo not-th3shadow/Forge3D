@@ -59,6 +59,7 @@ class SculptAgentConfig:
     geometry_config: GeometryCheckConfig | None = None
     status_cb: Callable[[str], None] | None = None
     cancel_event: threading.Event | None = None
+    vision_findings: list[InspectionFinding] = field(default_factory=list)
 
 
 @dataclass
@@ -192,6 +193,10 @@ class AutonomousSculptAgent:
         result = SculptAgentResult()
         tracker = CorrectionAttemptTracker(max_attempts_per_target=cfg.stall_max_attempts)
         excluded: set[str] = set()
+        # Injected VLM findings (Phase 3E handoff) carry stable ids; a targeted one that is accepted
+        # with improvement is treated as addressed since geometry evaluation cannot confirm
+        # aesthetic resolution.
+        injected_ids = {f.id for f in cfg.vision_findings}
         # Region-level stall counters: geometry findings rotate fresh ids every re-inspection, so a
         # region whose tool keeps reverting must be excluded even while the finding ids keep changing.
         region_stalls: dict[str, int] = {}
@@ -205,6 +210,11 @@ class AutonomousSculptAgent:
 
             # --- Observe: deterministic evaluation of the current scene state ---
             before_report = self.build_geometry_report()
+            if cfg.vision_findings:
+                # Phase 3E → Phase 4 handoff: VLM-sourced findings join the geometry pool. Their ids
+                # are stable across iterations (unlike re-inspected geometry findings), so the
+                # per-id exclusion/stall machinery applies to them unchanged.
+                before_report.findings.extend(cfg.vision_findings)
             actionable = [
                 f
                 for f in before_report.findings
@@ -272,6 +282,16 @@ class AutonomousSculptAgent:
                 reason = f"regression protection ({len(diff.regressions)} regression(s))"
             succeeded = accepted and len(diff.improvements) > 0
             tracker.record_attempt(finding.id, succeeded=succeeded)
+
+            if succeeded and finding.id in injected_ids:
+                # The geometry evaluator cannot confirm aesthetic resolution of a VLM finding;
+                # an accepted attempt that improved the scorecard is the best available signal,
+                # so treat the vision target as addressed instead of re-targeting it forever.
+                excluded.add(finding.id)
+                self._status(
+                    f"Iteration {i}: vision target '{finding.region_label}' addressed "
+                    f"(accepted with improvement); excluding from future selections."
+                )
 
             decision = "accepted" if accepted else "reverted"
             record = SculptIterationRecord(

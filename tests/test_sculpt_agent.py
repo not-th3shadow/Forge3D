@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 import forge3d.agent.sculpt_agent as sa
@@ -219,3 +222,129 @@ def test_region_stall_excludes_rotating_finding_ids(tmp_path, monkeypatch) -> No
     assert len(result.iterations) == 3
     assert all(r.decision == "reverted" for r in result.iterations)
     assert bridge.restored == ["sculpt_iter_01", "sculpt_iter_02", "sculpt_iter_03"]
+
+
+# ---------------------------------------------------------------------------
+# Phase 3E → Phase 4 handoff — injected VLM findings
+# ---------------------------------------------------------------------------
+
+
+def test_vision_finding_outprioritizes_geometry_and_is_addressed(tmp_path, monkeypatch) -> None:
+    """An injected HIGH-severity VLM finding is targeted before MEDIUM geometry findings; once
+    accepted with improvement it counts as addressed and never gets re-targeted."""
+    from forge3d.inspection.schemas import FindingSeverity
+
+    calls = {"n": 0}
+
+    def fake_evaluate(before, after, before_label="", after_label=""):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return ReportComparisonDiff(
+                before_report_id=before.report_id,
+                after_report_id=after.report_id,
+                improvements=["mesh integrity: 76.0 → 82.0"],
+            )
+        return ReportComparisonDiff(
+            before_report_id=before.report_id,
+            after_report_id=after.report_id,
+            regressions=["mesh integrity: 82.0 → 78.8"],
+        )
+
+    monkeypatch.setattr(sa, "evaluate_before_after", fake_evaluate)
+    project = ProjectManager.create(tmp_path / "SculptHandoff", "SculptHandoffTest")
+    bridge = FakeBridge()
+
+    vlm_finding = InspectionFinding(
+        id="fnd-vlm-bulge",
+        category="surface_definition",
+        region_label="Upper torso",
+        description="Visible bulge on the upper torso in front view.",
+        detection_method="vlm_bbox",
+        source_type=FindingSourceType.AI_VISUAL_INFERENCE,
+        severity=FindingSeverity.HIGH,
+    )
+    # Geometry reports carry only a MEDIUM Global finding; the VLM finding is injected via config.
+    script = [_report([_finding(fid="fnd-geo")]) for _ in range(4)]
+    agent = _ScriptedAgent(
+        bridge,
+        project,
+        script=script,
+        config=SculptAgentConfig(
+            max_iterations=3,
+            stall_max_attempts=2,
+            vision_findings=[vlm_finding],
+        ),
+    )
+
+    result = agent.run()
+
+    assert [r.finding_id for r in result.iterations] == ["fnd-vlm-bulge", "fnd-geo"]
+    assert result.iterations[0].decision == "accepted"  # addressed -> excluded from later picks
+    assert result.iterations[1].decision == "reverted"
+
+
+def test_vision_finding_stalls_on_persistent_reverts(tmp_path, monkeypatch) -> None:
+    """A VLM finding whose region keeps reverting converges via stable-id + region stall tracking."""
+    monkeypatch.setattr(
+        sa,
+        "evaluate_before_after",
+        lambda before, after, before_label="", after_label="": ReportComparisonDiff(
+            before_report_id=before.report_id,
+            after_report_id=after.report_id,
+            regressions=["mesh integrity: 80.0 → 78.8"],
+        ),
+    )
+    project = ProjectManager.create(tmp_path / "SculptVisionStall", "SculptVisionStallTest")
+    bridge = FakeBridge()
+
+    vlm_finding = InspectionFinding(
+        id="fnd-vlm-bulge",
+        category="surface_definition",
+        region_label="Upper torso",
+        description="Visible bulge on the upper torso in front view.",
+        detection_method="vlm_bbox",
+        source_type=FindingSourceType.AI_VISUAL_INFERENCE,
+    )
+    # Geometry pool is empty; only the injected VLM finding is actionable.
+    agent = _ScriptedAgent(
+        bridge,
+        project,
+        script=[],
+        config=SculptAgentConfig(max_iterations=5, stall_max_attempts=3, vision_findings=[vlm_finding]),
+    )
+
+    result = agent.run()
+
+    assert result.stopped_reason == "no_actionable_defects"
+    assert len(result.iterations) == 3
+    assert all(r.finding_id == "fnd-vlm-bulge" for r in result.iterations)
+
+
+def test_load_vision_findings_parses_report_and_list(tmp_path) -> None:
+    """Driver loader accepts a full report JSON or a bare findings array, filtering to AI findings."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("phase4_driver", str(Path(__file__).parents[1] / "scripts" / "phase4_sculpt_agent.py"))
+    driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(driver)  # type: ignore[union-attr]
+
+    vision = InspectionFinding(
+        id="fnd-vlm", category="surface_definition", region_label="Upper torso",
+        description="Bulge.", detection_method="vlm_bbox", source_type=FindingSourceType.AI_VISUAL_INFERENCE,
+    )
+    geometry = InspectionFinding(
+        id="fnd-geo", category="mesh_integrity", region_label="Global",
+        description="Open mesh.", detection_method="boundary_edges", source_type=FindingSourceType.MEASURED_GEOMETRY,
+    )
+
+    report_path = tmp_path / "report.json"
+    report_path.write_text(
+        '{"mesh_path": "/tmp/m.glb", "findings": [' + json.dumps(vision.model_dump(mode="json"))
+        + ", " + json.dumps(geometry.model_dump(mode="json")) + "]}"
+    )
+    loaded = driver.load_vision_findings(report_path)
+    assert [f.id for f in loaded] == ["fnd-vlm"]
+
+    list_path = tmp_path / "findings.json"
+    list_path.write_text(json.dumps([vision.model_dump(mode="json")]))
+    assert [f.id for f in driver.load_vision_findings(list_path)] == ["fnd-vlm"]

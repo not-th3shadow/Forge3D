@@ -38,7 +38,28 @@ from forge3d.blender.bridge import BlenderBridge
 from forge3d.blender.detector import detect_blender_installations
 from forge3d.config.settings import AppSettings
 from forge3d.core.models import BlenderMode
+from forge3d.inspection.schemas import FindingSourceType, InspectionFinding, InspectionReport
 from forge3d.project.manager import ProjectManager
+
+
+def load_vision_findings(path: Path) -> list[InspectionFinding]:
+    """Extract AI_VISUAL_INFERENCE findings from a persisted Phase 3E inspection report.
+
+    Accepts either a full report JSON (``findings`` key) or a bare findings list, so both
+    ``inspections/<id>/report.json`` dumps and hand-authored finding files work.
+    """
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        raw_findings = data.get("findings", [])
+    elif isinstance(data, list):
+        raw_findings = data
+    else:
+        raise SystemExit(f"{path}: expected a report object or findings array")
+    findings = [InspectionFinding.model_validate(item) for item in raw_findings]
+    vision = [f for f in findings if f.source_type is FindingSourceType.AI_VISUAL_INFERENCE]
+    if not vision:
+        raise SystemExit(f"{path}: no AI_VISUAL_INFERENCE findings found ({len(findings)} total)")
+    return vision
 
 
 def resolve_blender_executable(settings: AppSettings, override: str = "") -> str:
@@ -67,6 +88,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--smooth-iterations", type=int, default=4)
     parser.add_argument("--stall-max-attempts", type=int, default=3)
     parser.add_argument(
+        "--vision-report",
+        type=Path,
+        default=None,
+        help="Phase 3E inspection report JSON (or findings array) whose AI_VISUAL_INFERENCE "
+        "findings are injected into the agent's target pool (Phase 3E → Phase 4 handoff)",
+    )
+    parser.add_argument(
         "--export-out",
         type=Path,
         default=None,
@@ -88,6 +116,11 @@ def main(argv: list[str] | None = None) -> int:
     def _status(message: str) -> None:
         print(f"[sculpt-agent] {message}", flush=True)
 
+    vision_findings: list[InspectionFinding] = []
+    if args.vision_report is not None:
+        vision_findings = load_vision_findings(args.vision_report.expanduser().resolve())
+        _status(f"Loaded {len(vision_findings)} VLM finding(s) from {args.vision_report}")
+
     config = SculptAgentConfig(
         max_iterations=args.max_iterations,
         strength=args.strength,
@@ -96,6 +129,7 @@ def main(argv: list[str] | None = None) -> int:
         smooth_iterations=args.smooth_iterations,
         stall_max_attempts=args.stall_max_attempts,
         status_cb=_status,
+        vision_findings=vision_findings,
     )
 
     t0 = time.monotonic()
@@ -117,7 +151,11 @@ def main(argv: list[str] | None = None) -> int:
             "project": str(project.root_dir),
             "mesh": str(args.mesh) if args.mesh else "",
             "blender_executable": exe,
-            "config": asdict(config) | {"status_cb": None},
+            "config": asdict(config)
+            | {
+                "status_cb": None,
+                "vision_findings": [f.model_dump(mode="json") for f in vision_findings],
+            },
             "stopped_reason": result.stopped_reason,
             "accepted_count": result.accepted_count,
             "reverted_count": result.reverted_count,

@@ -154,6 +154,22 @@ CREATE TABLE IF NOT EXISTS refinement_steps (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS reconstruction_runs (
+    id TEXT PRIMARY KEY,
+    project_name TEXT NOT NULL DEFAULT '',
+    mesh_path TEXT NOT NULL DEFAULT '',
+    original_sha256 TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'running',
+    total_components INTEGER NOT NULL DEFAULT 0,
+    stitched_components INTEGER NOT NULL DEFAULT 0,
+    unattached_components INTEGER NOT NULL DEFAULT 0,
+    failed_components INTEGER NOT NULL DEFAULT 0,
+    wall_seconds REAL NOT NULL DEFAULT 0.0,
+    summary_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_ops_created ON operations(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_chk_created ON checkpoints(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
@@ -162,6 +178,7 @@ CREATE INDEX IF NOT EXISTS idx_insp_created ON inspections(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_refrun_created ON refinement_runs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_refstep_run ON refinement_steps(run_id, step_index ASC);
 CREATE INDEX IF NOT EXISTS idx_refstep_created ON refinement_steps(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_recrrun_created ON reconstruction_runs(created_at DESC);
 """
 
 
@@ -581,4 +598,63 @@ class ProjectDatabase:
                 rows = self._conn.execute(
                     "SELECT * FROM refinement_steps ORDER BY created_at DESC LIMIT ?", (limit,)
                 ).fetchall()
+        return [dict(r) for r in rows]
+
+    # --- Phase 4.5 reconstruction runs -------------------------------------------
+
+    def upsert_reconstruction_run(self, record: dict) -> None:
+        now = utc_now_iso()
+        created = str(record.get("created_at") or now)
+        updated = str(record.get("updated_at") or now)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO reconstruction_runs (
+                    id, project_name, mesh_path, original_sha256, status,
+                    total_components, stitched_components, unattached_components,
+                    failed_components, wall_seconds, summary_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    project_name=excluded.project_name,
+                    mesh_path=excluded.mesh_path,
+                    original_sha256=excluded.original_sha256,
+                    status=excluded.status,
+                    total_components=excluded.total_components,
+                    stitched_components=excluded.stitched_components,
+                    unattached_components=excluded.unattached_components,
+                    failed_components=excluded.failed_components,
+                    wall_seconds=excluded.wall_seconds,
+                    summary_json=excluded.summary_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    str(record.get("id") or record.get("run_id")),
+                    str(record.get("project_name", "")),
+                    str(record.get("mesh_path", "")),
+                    str(record.get("original_sha256", "")),
+                    str(record.get("status", "running")),
+                    int(record.get("total_components", 0)),
+                    int(record.get("stitched_components", 0)),
+                    int(record.get("unattached_components", 0)),
+                    int(record.get("failed_components", 0)),
+                    float(record.get("wall_seconds", 0.0)),
+                    str(record.get("summary_json", "{}")),
+                    created,
+                    updated,
+                ),
+            )
+            self._conn.commit()
+
+    def get_reconstruction_run(self, run_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM reconstruction_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_reconstruction_runs(self, limit: int = 100) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM reconstruction_runs ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
         return [dict(r) for r in rows]

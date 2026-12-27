@@ -72,6 +72,7 @@ from forge3d.refinement.session import (
 from forge3d.refinement.session_worker import RefinementSessionWorker
 from forge3d.refinement.worker_pool import ManagedRenderWorker
 from forge3d.ui.async_tasks import BackgroundTaskWorker
+from forge3d.ui.reconstruction_worker import ReconstructionWorker
 from forge3d.ui.refinement_worker import RefinementWorker
 from forge3d.ui.sculpt_worker import SculptAgentWorker
 from forge3d.ui.pages.asset_library_page import AssetLibraryPage
@@ -210,6 +211,7 @@ class MainWindow(QMainWindow):
         self._sculpt_worker: SculptAgentWorker | None = None
         self._refine_worker: RefinementSessionWorker | None = None
         self._refine_run_worker: RefinementWorker | None = None
+        self._recon_worker: ReconstructionWorker | None = None
         self._bg_tasks: list[BackgroundTaskWorker] = []
         self.auto_apply_recovery: bool = False
         self._expand_saved_sizes: tuple[list[int], list[int]] | None = None
@@ -479,6 +481,10 @@ class MainWindow(QMainWindow):
         fp.stop_requested.connect(self._refine_stop)
         fp.estop_requested.connect(self._refine_estop)
         fp.restore_checkpoint_requested.connect(self.restore_refinement_checkpoint)
+        rcp = rp.recon_panel
+        rcp.reconstruct_requested.connect(self.start_reconstruction)
+        rcp.cancel_requested.connect(self._recon_cancel)
+        rcp.plan_candidates_requested.connect(self._plan_reconstruction_candidates)
         ip.focus_finding_requested.connect(self._on_focus_finding)
 
         rf = rp.refine_panel
@@ -1418,6 +1424,113 @@ class MainWindow(QMainWindow):
             busy_message="Restoring refinement checkpoint…",
         )
 
+    # --- Phase 4.5 Regional Reconstruction ---
+    def start_reconstruction(self, options: dict) -> None:
+        """Launch regional reconstruction from the Reconstruct tab with the selected model + options."""
+        if self.project is None:
+            QMessageBox.information(self, "No Project Open", "Create or open a project first.")
+            return
+        mesh_path = self._current_active_mesh_path()
+        if mesh_path is None:
+            QMessageBox.information(self, "No Model Loaded", "Load or generate a 3D model first.")
+            return
+        if self._recon_worker and self._recon_worker.isRunning():
+            QMessageBox.information(self, "Reconstruction Active", "A reconstruction run is already active.")
+            return
+
+        panel = self.right_panel.recon_panel
+        model_id = str(options.get("model_id", ""))
+        entry = ModelManagerService(self.settings.resolve_models_dir()).get_model(model_id)
+        if entry is None:
+            QMessageBox.warning(self, "Unknown Model", f"Model '{model_id}' not found in catalog.")
+            return
+
+        candidates = panel.planned_candidates()
+        report = self.right_panel.inspection_panel.current_report()
+        if not candidates and report is None:
+            QMessageBox.information(
+                self,
+                "No Candidates",
+                "Run an inspection or press 'Plan Candidates from Inspection' to derive regional candidates.",
+            )
+            return
+
+        panel.set_running(True)
+        self._recon_worker = ReconstructionWorker(
+            mesh_path,
+            self.project,
+            backend=self.ai_backend,
+            model_entry=entry,
+            models_dir=self.settings.resolve_models_dir(),
+            blender_executable=self.settings.blender_executable,
+            candidates=candidates or None,
+            report=None if candidates else report,
+            max_components=int(options.get("max_components", 8)),
+            stitch=bool(options.get("stitch", True)),
+            overlap_scale=float(options.get("overlap_scale", 1.08)),
+            seed=int(options.get("seed", 42)),
+            parent=self,
+        )
+        worker = self._recon_worker
+        worker.status.connect(self._on_recon_status)
+        worker.succeeded.connect(self._on_recon_finished)
+        worker.failed.connect(self._on_recon_failed)
+        worker.start()
+
+    def _plan_reconstruction_candidates(self) -> None:
+        """Derive reconstruction candidates from the current inspection report (off the main thread)."""
+        if self.project is None:
+            QMessageBox.information(self, "No Project Open", "Create or open a project first.")
+            return
+        report = self.right_panel.inspection_panel.current_report()
+        if report is None:
+            QMessageBox.information(
+                self, "No Inspection", "Run an inspection first — candidates come from its flagged regions."
+            )
+            return
+
+        def _plan() -> list:
+            from forge3d.reconstruction.engine import plan_reconstruction_candidates
+
+            return plan_reconstruction_candidates(self.project, report)
+
+        self._run_bg_task(
+            "plan_reconstruction_candidates",
+            _plan,
+            on_success=lambda cands: (
+                self.right_panel.recon_panel.set_candidates(cands),
+                self.statusBar().showMessage(f"Planned {len(cands)} reconstruction candidate(s).", 4000),
+            ),
+            busy_message="Planning regional reconstruction candidates…",
+        )
+
+    def _on_recon_status(self, message: str) -> None:
+        self.right_panel.recon_panel.append_status(message)
+        self.statusBar().showMessage(f"[Reconstruct] {message}", 2000)
+
+    def _on_recon_finished(self, summary: dict) -> None:
+        panel = self.right_panel.recon_panel
+        panel.set_running(False)
+        panel.set_summary(summary)
+        msg = (
+            f"Reconstruction finished ({summary.get('status')}): "
+            f"{summary.get('stitched_components', 0)}/{summary.get('total_components', 0)} components stitched."
+        )
+        panel.append_status(msg)
+        QMessageBox.information(self, "Regional Reconstruction Complete", msg)
+
+    def _on_recon_failed(self, msg: str, tb: str) -> None:
+        self.right_panel.recon_panel.set_running(False)
+        self.right_panel.recon_panel.append_status(f"Reconstruction failed: {msg}")
+        QMessageBox.warning(self, "Regional Reconstruction Failed", msg)
+
+    def _recon_cancel(self) -> None:
+        if self._recon_worker and self._recon_worker.isRunning():
+            self._recon_worker.cancel()
+            self.statusBar().showMessage(
+                "[Reconstruct] Cancel requested — halting after the current candidate.", 4000
+            )
+
     def _on_inspection_report_ready(self, report: InspectionReport) -> None:
         self.right_panel.inspection_panel.set_running(False)
         self.right_panel.inspection_panel.set_report(report)
@@ -2039,6 +2152,9 @@ class MainWindow(QMainWindow):
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
             self.statusBar().showMessage("Stop requested — halting at next safe opportunity.", 4000)
+        if self._recon_worker and self._recon_worker.isRunning():
+            self._recon_worker.cancel()
+            self.statusBar().showMessage("Reconstruction cancel requested — halting after the current candidate.", 4000)
 
     def emergency_stop(self) -> None:
         if self._refine_worker and self._refine_worker.isRunning():
@@ -2049,6 +2165,8 @@ class MainWindow(QMainWindow):
             self._insp_worker.cancel()
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
+        if self._recon_worker and self._recon_worker.isRunning():
+            self._recon_worker.cancel()
         killed_bl = self.bridge.emergency_stop() + self.render_worker.emergency_stop()
         killed_ai = self.ai_backend.emergency_stop()
         killed_vis = self.vision_backend.emergency_stop()
@@ -2060,6 +2178,7 @@ class MainWindow(QMainWindow):
         self.right_panel.inspection_panel.set_running(False)
         self.right_panel.refine_panel.set_running(False)
         self.right_panel.run_refine_panel.set_running(False)
+        self.right_panel.recon_panel.set_running(False)
         self.right_panel.refine_panel.update_worker_telemetry(self.render_worker.telemetry())
         self.bottom_panel.set_job_summary("Cancelled by Emergency Stop.", completed=False)
         self.model_manager_page.refresh()
@@ -2258,6 +2377,10 @@ class MainWindow(QMainWindow):
         if self._refine_run_worker and self._refine_run_worker.isRunning():
             self._refine_run_worker.stop()
             self._refine_run_worker.wait(1500)
+
+        if self._recon_worker and self._recon_worker.isRunning():
+            self._recon_worker.cancel()
+            self._recon_worker.wait(1500)
 
         self.ai_backend.shutdown()
         self.vision_backend.shutdown()

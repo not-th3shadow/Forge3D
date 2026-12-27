@@ -92,4 +92,42 @@ def test_main_window_smoke(qtbot, tmp_path: Path, monkeypatch) -> None:
     assert "fill_small_holes" in fp.proposal_list.item(0).text()
     assert "mesh_integrity" in fp.metrics_lbl.text()
 
+    # Phase 4.5 Reconstruct tab: model combo, candidate list, run/cancel + summary wiring
+    from forge3d.reconstruction.schemas import ReconstructionCandidate
+
+    rc = win.right_panel.recon_panel
+    assert rc.model_combo.count() >= 1
+    assert rc.model_combo.itemData(0) == "hunyuan3d-2mv"
+    assert win._recon_worker is None
+    rc.set_running(True)
+    assert not rc.run_btn.isEnabled()
+    assert rc.cancel_btn.isEnabled()
+    rc.set_candidates(
+        [
+            ReconstructionCandidate(
+                region_id="reg_wing",
+                label="Wing tip",
+                bounds_3d_gltf=[[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
+                crop_paths={"front": "/tmp/f.png"},
+            )
+        ]
+    )
+    assert rc.candidate_list.count() == 1
+    assert len(rc.planned_candidates()) == 1
+    rc.set_summary(
+        {
+            "run_id": "rrun_recon",
+            "status": "completed",
+            "total_components": 1,
+            "stitched_components": 1,
+            "unattached_components": 0,
+            "failed_components": 0,
+            "wall_seconds": 3.2,
+            "results": [{"status": "stitched", "label": "Wing tip", "wall_seconds": 3.2, "notes": ["Stitched."]}],
+        }
+    )
+    assert rc.result_list.count() == 1
+    rc.set_running(False)
+    assert rc.run_btn.isEnabled()
+
     win.close()

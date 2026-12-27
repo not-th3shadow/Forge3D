@@ -91,6 +91,28 @@ def compute_alignment(
     return scale, offset
 
 
+def plan_reconstruction_candidates(
+    project: ProjectManager, report: InspectionReport
+) -> list[ReconstructionCandidate]:
+    """Route inspection-flagged regions through regional reference cropping (no engine instance needed)."""
+    crop_dir = project.root_dir / "references" / "regional"
+    candidates: list[ReconstructionCandidate] = []
+    for region in identify_reconstruction_candidates(report):
+        crops = crop_regional_references(project, region, crop_dir)
+        candidates.append(
+            ReconstructionCandidate(
+                region_id=region.region_id,
+                label=region.label,
+                detection_method=region.detection_method,
+                rationale=region.reconstruction_rationale or "",
+                bounds_3d_gltf=region.bounds_3d_gltf,
+                crop_paths=crops,
+                closeup_render_paths=dict(region.closeup_render_paths),
+            )
+        )
+    return candidates
+
+
 class RegionalReconstructionEngine:
     """Generates and stitches independent regional components onto a primary asset."""
 
@@ -114,22 +136,7 @@ class RegionalReconstructionEngine:
 
     def plan_from_report(self, report: InspectionReport) -> list[ReconstructionCandidate]:
         """Route inspection-flagged regions through regional reference cropping."""
-        crop_dir = self.project.root_dir / "references" / "regional"
-        candidates: list[ReconstructionCandidate] = []
-        for region in identify_reconstruction_candidates(report):
-            crops = crop_regional_references(self.project, region, crop_dir)
-            candidates.append(
-                ReconstructionCandidate(
-                    region_id=region.region_id,
-                    label=region.label,
-                    detection_method=region.detection_method,
-                    rationale=region.reconstruction_rationale or "",
-                    bounds_3d_gltf=region.bounds_3d_gltf,
-                    crop_paths=crops,
-                    closeup_render_paths=dict(region.closeup_render_paths),
-                )
-            )
-        return candidates
+        return plan_reconstruction_candidates(self.project, report)
 
     # --- execution ----------------------------------------------------------------
 

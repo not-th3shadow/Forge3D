@@ -27,6 +27,8 @@ Verified on: CachyOS (kernel 6.x, Wayland), Blender 5.3.1, CPython 3.13.18 via u
 | 14 | `blender_addon/forge3d_bridge/geometry_ops.py`, `tool_executor.py`, `tools/registry.py` | **Phase 4 headless sculpt brushes**: falloff-weighted `sculpt_draw` (normal / toward-/away-from-center displacement), `sculpt_grab` (weighted region translation), and `smooth_region` (falloff Laplacian smoothing) in pure bpy/bmesh/mathutils with optional vertex-group region locking; registered as active tools with real Pydantic param models. |
 | 15 | `src/forge3d/agent/sculpt_agent.py` | **Phase 4 autonomous sculpt agent**: checkpoint-guarded Observe→Plan→Checkpoint→Modify→Evaluate→Accept/Revert loop over a `BlenderBridge`, deterministic geometry-only evaluation reports, regression protection, stall exclusion via `CorrectionAttemptTracker`; Qt-free and headless-usable. |
 | 16 | `scripts/phase4_sculpt_agent.py` | Headless Phase 4 driver: launches Forge3D-owned background Blender, imports the target mesh, runs the agent with tunables, exports the corrected GLB + JSON run summary. Plus a `-m blender` integration check for the sculpt brushes. |
+| 17 | `src/forge3d/agent/sculpt_agent.py`, `scripts/phase4_sculpt_agent.py` | **Phase 3E → Phase 4 handoff**: `SculptAgentConfig.vision_findings` injects VLM-sourced findings (stable ids) into the geometry target pool; an injected finding accepted with improvement is treated as addressed. Driver `--vision-report` loads a persisted inspection report and injects its `AI_VISUAL_INFERENCE` findings. |
+| 18 | `src/forge3d/ui/sculpt_worker.py`, `ui/main_window.py`, `ui/widgets/inspection_panel.py` | **In-app autonomous sculpt**: `SculptAgentWorker` QThread (own background Blender, live status signal, cancel event) + "Autonomous Sculpt (Phase 4)" button on the inspection panel; AI findings from the current report are injected as targets. Cancel cancels whichever active job is running. |
 
 ## Setup (Linux)
 
@@ -102,6 +104,18 @@ The agent loop needs no GUI and no VLM: evaluation is deterministic geometry ins
   bridge) and `tests/test_tool_registry.py`; real-Blender check: `-m blender` integration test.
 - Run summary lands at `/tmp/opencode/phase4_sculpt_report.json`; corrected mesh exports to
   `<project>/meshes/sculpt_agent_final.glb`.
+
+### Phase 3E → Phase 4 handoff + in-app trigger
+
+- `--vision-report <report.json>` injects a Phase 3E inspection report's `AI_VISUAL_INFERENCE`
+  findings into the agent's target pool (accepts a full report JSON or a bare findings array),
+  so aesthetic defects (e.g. VLM-detected bulges) get targeted alongside geometry findings.
+- Injected findings carry stable ids, so per-id exclusion and region stall tracking apply to them;
+  an injected finding accepted with improvement counts as addressed (geometry evaluation cannot
+  confirm aesthetic resolution).
+- In-app: the inspection panel's **"Autonomous Sculpt (Phase 4)"** button runs the same loop via
+  `SculptAgentWorker` (background Blender, live status in the panel, Cancel cancels the active job)
+  and injects AI findings from the currently displayed report automatically.
 
 Verified end-to-end headless (Blender 5.3.1 background mode): a synthetic bulged icosphere with
 an injected degenerate triangle ran 5 full Observe→Plan→Checkpoint→Modify→Evaluate→Accept cycles

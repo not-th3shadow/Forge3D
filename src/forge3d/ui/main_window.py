@@ -61,6 +61,7 @@ from forge3d.project.exporter import resolve_safe_export_path
 from forge3d.project.manager import ProjectManager
 from forge3d.project.recovery import apply_project_recovery, scan_project_for_recovery
 from forge3d.ui.async_tasks import BackgroundTaskWorker
+from forge3d.ui.sculpt_worker import SculptAgentWorker
 from forge3d.ui.pages.asset_library_page import AssetLibraryPage
 from forge3d.ui.pages.blender_page import BlenderPage
 from forge3d.ui.pages.diagnostics_page import DiagnosticsPage
@@ -175,6 +176,7 @@ class MainWindow(QMainWindow):
         self._worker: ProgressiveJobWorker | None = None
         self._gen_worker: GenerationJobWorker | None = None
         self._insp_worker: InspectionJobWorker | None = None
+        self._sculpt_worker: SculptAgentWorker | None = None
         self._bg_tasks: list[BackgroundTaskWorker] = []
         self.auto_apply_recovery: bool = False
 
@@ -411,6 +413,7 @@ class MainWindow(QMainWindow):
         ip = rp.inspection_panel
         ip.inspect_requested.connect(self.start_inspection)
         ip.cancel_inspection_requested.connect(self.cancel_inspection)
+        ip.sculpt_agent_requested.connect(self.start_sculpt_agent)
         ip.regional_inspection_requested.connect(self.open_regional_inspection_dialog)
         ip.focus_finding_requested.connect(self._on_focus_finding)
 
@@ -738,8 +741,78 @@ class MainWindow(QMainWindow):
         self._insp_worker.start()
 
     def cancel_inspection(self) -> None:
+        if self._sculpt_worker and self._sculpt_worker.isRunning():
+            self._sculpt_worker.cancel()
+            return
         if self._insp_worker and self._insp_worker.isRunning():
             self._insp_worker.cancel()
+
+    # --- Phase 4 Autonomous Sculpt ---
+    def start_sculpt_agent(self) -> None:
+        """Launch the autonomous sculpt agent in a background Blender over the active mesh."""
+        if self.project is None:
+            QMessageBox.information(self, "No Project Open", "Create or open a project first.")
+            return
+        mesh_path = self._current_active_mesh_path()
+        if mesh_path is None:
+            QMessageBox.information(self, "No Model Loaded", "Load or generate a 3D model first.")
+            return
+        if self._sculpt_worker and self._sculpt_worker.isRunning():
+            QMessageBox.information(self, "Sculpt Agent Active", "An autonomous sculpt run is already active.")
+            return
+
+        # Phase 3E → Phase 4 handoff: inject AI findings from the current inspection report so the
+        # agent can target aesthetic defects (e.g. VLM-detected bulges) alongside geometry findings.
+        vision_findings: list[InspectionFinding] = []
+        panel = self.right_panel.inspection_panel
+        report = panel.current_report()
+        if report is not None:
+            from forge3d.inspection.schemas import FindingSourceType, FindingStatus
+
+            vision_findings = [
+                f
+                for f in report.findings
+                if f.source_type is FindingSourceType.AI_VISUAL_INFERENCE
+                and f.status not in (FindingStatus.DISMISSED, FindingStatus.RESOLVED)
+            ]
+
+        panel.set_sculpt_running(True)
+        self._sculpt_worker = SculptAgentWorker(
+            mesh_path,
+            self.project,
+            blender_executable=self.settings.blender_executable,
+            vision_findings=vision_findings,
+            parent=self,
+        )
+        worker = self._sculpt_worker
+        worker.status.connect(self._on_sculpt_status)
+        worker.succeeded.connect(self._on_sculpt_finished)
+        worker.failed.connect(self._on_sculpt_failed)
+        worker.start()
+
+    def _on_sculpt_status(self, message: str) -> None:
+        panel = self.right_panel.inspection_panel
+        panel.status_lbl.setText(message)
+        self.statusBar().showMessage(f"[Sculpt] {message}", 2000)
+
+    def _on_sculpt_finished(self, result) -> None:
+        self.right_panel.inspection_panel.set_sculpt_running(False)
+        msg = (
+            f"Autonomous sculpt finished ({result.stopped_reason}): "
+            f"{len(result.iterations)} iteration(s), {result.accepted_count} accepted, "
+            f"{result.reverted_count} reverted in {result.duration_seconds:.1f}s."
+        )
+        self.right_panel.inspection_panel.status_lbl.setText(msg)
+        QMessageBox.information(
+            self,
+            "Autonomous Sculpt Complete",
+            msg + "\n\nCorrected mesh: meshes/sculpt_agent_final.glb",
+        )
+
+    def _on_sculpt_failed(self, msg: str, tb: str) -> None:
+        self.right_panel.inspection_panel.set_sculpt_running(False)
+        self.right_panel.inspection_panel.status_lbl.setText(f"Sculpt agent failed: {msg}")
+        QMessageBox.warning(self, "Autonomous Sculpt Failed", msg)
 
     def _on_inspection_report_ready(self, report: InspectionReport) -> None:
         self.right_panel.inspection_panel.set_running(False)

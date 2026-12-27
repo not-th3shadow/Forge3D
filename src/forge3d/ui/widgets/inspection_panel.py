@@ -124,6 +124,7 @@ class InspectionPanel(QWidget):
 
     inspect_requested = Signal(str, object, int)  # mode, AssetCategory, resolution
     cancel_inspection_requested = Signal()
+    sculpt_agent_requested = Signal()  # Phase 4 autonomous sculpt loop over the active mesh
     inspect_blender_clicked = Signal()
     regional_inspection_requested = Signal(object)  # InspectionReport
     focus_finding_requested = Signal(object)        # InspectionFinding
@@ -222,6 +223,15 @@ class InspectionPanel(QWidget):
         r3.addWidget(self.history_btn, 1)
         r3.addWidget(self.export_btn, 1)
         cv.addLayout(r3)
+
+        self.sculpt_btn = QPushButton("Autonomous Sculpt (Phase 4)")
+        self.sculpt_btn.setObjectName("cardBtn")
+        self.sculpt_btn.setToolTip(
+            "Run the checkpoint-guarded Observe→Plan→Checkpoint→Modify→Evaluate→Accept/Revert loop "
+            "in a background Blender instance. AI findings from the current report are injected as targets."
+        )
+        self.sculpt_btn.clicked.connect(self.sculpt_agent_requested.emit)
+        cv.addWidget(self.sculpt_btn)
 
         self.status_lbl = QLabel("Idle — select a model and run an inspection.")
         self.status_lbl.setWordWrap(True)
@@ -390,6 +400,19 @@ class InspectionPanel(QWidget):
         self.insp_progress.setVisible(running)
         if not running:
             self.insp_progress.setRange(0, 100)
+
+    def set_sculpt_running(self, running: bool) -> None:
+        """Toggle the Phase 4 sculpt controls while the autonomous agent loop is active."""
+        self.sculpt_btn.setEnabled(not running)
+        if running:
+            self.cancel_btn.setEnabled(True)
+            self.status_lbl.setText("Autonomous sculpt agent starting…")
+        else:
+            self.cancel_btn.setEnabled(False)
+
+    def current_report(self) -> InspectionReport | None:
+        """The report currently displayed in the panel (None until an inspection completes)."""
+        return self._current_report
 
     def update_stage(self, message: str, done: int, total: int) -> None:
         self.status_lbl.setText(message)

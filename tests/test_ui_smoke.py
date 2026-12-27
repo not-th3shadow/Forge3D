@@ -46,4 +46,22 @@ def test_main_window_smoke(qtbot, tmp_path: Path, monkeypatch) -> None:
     assert win.model_manager_page.table.rowCount() >= 6
     assert win.blender_page.tools_table.rowCount() >= 18
 
+    # Phase 4 sculpt wiring: panel button + signals, worker cancel plumbing
+    ip = win.right_panel.inspection_panel
+    assert ip.sculpt_btn.text() == "Autonomous Sculpt (Phase 4)"
+    assert ip.current_report() is None
+    assert win._sculpt_worker is None
+    ip.set_sculpt_running(True)
+    assert not ip.sculpt_btn.isEnabled()
+    assert ip.cancel_btn.isEnabled()
+    ip.set_sculpt_running(False)
+    assert ip.sculpt_btn.isEnabled()
+
+    from forge3d.ui.sculpt_worker import SculptAgentWorker
+
+    worker = SculptAgentWorker(Path("/tmp/m.glb"), proj)
+    assert not worker._cancel.is_set()
+    worker.cancel()
+    assert worker._cancel.is_set()
+
     win.close()

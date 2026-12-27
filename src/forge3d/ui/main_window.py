@@ -61,6 +61,7 @@ from forge3d.project.exporter import resolve_safe_export_path
 from forge3d.project.manager import ProjectManager
 from forge3d.project.recovery import apply_project_recovery, scan_project_for_recovery
 from forge3d.ui.async_tasks import BackgroundTaskWorker
+from forge3d.ui.refinement_worker import RefinementWorker
 from forge3d.ui.sculpt_worker import SculptAgentWorker
 from forge3d.ui.pages.asset_library_page import AssetLibraryPage
 from forge3d.ui.pages.blender_page import BlenderPage
@@ -177,6 +178,7 @@ class MainWindow(QMainWindow):
         self._gen_worker: GenerationJobWorker | None = None
         self._insp_worker: InspectionJobWorker | None = None
         self._sculpt_worker: SculptAgentWorker | None = None
+        self._refine_worker: RefinementWorker | None = None
         self._bg_tasks: list[BackgroundTaskWorker] = []
         self.auto_apply_recovery: bool = False
 
@@ -415,6 +417,13 @@ class MainWindow(QMainWindow):
         ip.cancel_inspection_requested.connect(self.cancel_inspection)
         ip.sculpt_agent_requested.connect(self.start_sculpt_agent)
         ip.regional_inspection_requested.connect(self.open_regional_inspection_dialog)
+        fp = rp.refine_panel
+        fp.refine_requested.connect(self.start_refinement)
+        fp.pause_requested.connect(self._refine_pause)
+        fp.resume_requested.connect(self._refine_resume)
+        fp.stop_requested.connect(self._refine_stop)
+        fp.estop_requested.connect(self._refine_estop)
+        fp.restore_checkpoint_requested.connect(self.restore_refinement_checkpoint)
         ip.focus_finding_requested.connect(self._on_focus_finding)
 
         bp = self.bottom_panel
@@ -813,6 +822,123 @@ class MainWindow(QMainWindow):
         self.right_panel.inspection_panel.set_sculpt_running(False)
         self.right_panel.inspection_panel.status_lbl.setText(f"Sculpt agent failed: {msg}")
         QMessageBox.warning(self, "Autonomous Sculpt Failed", msg)
+
+    # --- Milestone 4D Refinement Approval Workspace ---
+    def start_refinement(self, approval_mode: str, max_steps: int, wall_seconds: float, deformation: bool) -> None:
+        """Launch the refinement engine in the Refine tab with the selected approval mode."""
+        if self.project is None:
+            QMessageBox.information(self, "No Project Open", "Create or open a project first.")
+            return
+        mesh_path = self._current_active_mesh_path()
+        if mesh_path is None:
+            QMessageBox.information(self, "No Model Loaded", "Load or generate a 3D model first.")
+            return
+        if self._refine_worker and self._refine_worker.isRunning():
+            QMessageBox.information(self, "Refinement Active", "A refinement run is already active.")
+            return
+
+        from forge3d.refinement.schemas import ApprovalMode
+
+        panel = self.right_panel.refine_panel
+        panel.set_running(True)
+        self._refine_worker = RefinementWorker(
+            mesh_path,
+            self.project,
+            blender_executable=self.settings.blender_executable,
+            approval_mode=ApprovalMode(approval_mode),
+            max_steps=max_steps,
+            wall_seconds=wall_seconds,
+            enable_deformation=deformation,
+            parent=self,
+        )
+        worker = self._refine_worker
+        worker.status.connect(self._on_refine_status)
+        worker.succeeded.connect(self._on_refine_finished)
+        worker.failed.connect(self._on_refine_failed)
+        worker.start()
+
+    def _on_refine_status(self, message: str) -> None:
+        self.right_panel.refine_panel.append_status(message)
+        self.statusBar().showMessage(f"[Refine] {message}", 2000)
+
+    def _on_refine_finished(self, summary: dict) -> None:
+        panel = self.right_panel.refine_panel
+        panel.set_running(False)
+        panel.set_summary(summary)
+        msg = (
+            f"Refinement finished ({summary.get('status')}): "
+            f"{summary.get('accepted_steps', 0)}/{summary.get('total_steps', 0)} steps accepted."
+        )
+        panel.append_status(msg)
+        QMessageBox.information(self, "Refinement Complete", msg)
+
+    def _on_refine_failed(self, msg: str, tb: str) -> None:
+        self.right_panel.refine_panel.set_running(False)
+        self.right_panel.refine_panel.append_status(f"Refinement failed: {msg}")
+        QMessageBox.warning(self, "Refinement Failed", msg)
+
+    def _refine_pause(self) -> None:
+        if self._refine_worker:
+            self._refine_worker.pause()
+            self.right_panel.refine_panel.set_paused(True)
+
+    def _refine_resume(self) -> None:
+        if self._refine_worker:
+            self._refine_worker.resume()
+            self.right_panel.refine_panel.set_paused(False)
+
+    def _refine_stop(self) -> None:
+        if self._refine_worker:
+            self._refine_worker.stop()
+            self.statusBar().showMessage("[Refine] Stop requested — rolling back at next check point.", 4000)
+
+    def _refine_estop(self) -> None:
+        if self._refine_worker:
+            self._refine_worker.e_stop()
+            self.statusBar().showMessage(
+                "[Refine] Emergency stop — terminating Forge3D-owned Blender PIDs.", 4000
+            )
+
+    def restore_refinement_checkpoint(self, path: str) -> None:
+        """One-click rollback: import a step checkpoint into the live session (or background Blender)."""
+        if self.project is None:
+            return
+        from forge3d.core.models import CheckpointRecord
+
+        record = CheckpointRecord(label="refine_restore", step_name="", blend_path=path)
+        bridge = self.bridge if self.bridge.is_connected else None
+        owns_bg = bridge is None
+
+        def _restore() -> str:
+            b = bridge
+            if owns_bg:
+                from forge3d.blender.bridge import BlenderBridge as BB
+
+                b = BB()
+                exe = self.settings.blender_executable or "/usr/bin/blender"
+                b.launch_and_connect(exe, mode=BlenderMode.BACKGROUND, startup_timeout=30.0)
+            try:
+                if path.endswith(".glb"):
+                    b.execute_tool("import_model", {"path": path}, timeout=120.0)
+                else:
+                    b.restore_checkpoint(record, self.project)
+                out = self.project.root_dir / "meshes" / "refinement_restored.glb"
+                b.execute_tool("export_glb", {"path": str(out), "apply_modifiers": True}, timeout=120.0)
+                if owns_bg:
+                    b.disconnect(graceful=True)
+                return str(out)
+            finally:
+                pass
+
+        self._run_bg_task(
+            "restore-checkpoint",
+            _restore,
+            on_success=lambda out: (
+                self.statusBar().showMessage(f"Restored checkpoint → {out}", 4000),
+                self.right_panel.refine_panel.append_status(f"Checkpoint restored: {out}"),
+            ),
+            busy_message="Restoring refinement checkpoint…",
+        )
 
     def _on_inspection_report_ready(self, report: InspectionReport) -> None:
         self.right_panel.inspection_panel.set_running(False)

@@ -64,4 +64,32 @@ def test_main_window_smoke(qtbot, tmp_path: Path, monkeypatch) -> None:
     worker.cancel()
     assert worker._cancel.is_set()
 
+    # Milestone 4D Refine tab: governance buttons, proposal queue + step timeline wiring
+    fp = win.right_panel.refine_panel
+    assert fp.mode_combo.count() == 4
+    assert fp.mode_combo.itemData(0) == "suggest_only"
+    assert win._refine_worker is None
+    fp.set_running(True)
+    assert not fp.run_btn.isEnabled()
+    assert fp.estop_btn.isEnabled()
+    fp.set_paused(True)
+    assert fp.pause_btn.text() == "Resume"
+    fp.set_paused(False)
+    fp.set_summary(
+        {
+            "run_id": "rrun_test",
+            "status": "suggest_only_complete",
+            "accepted_steps": 0,
+            "total_steps": 0,
+            "wall_seconds": 1.5,
+            "proposals": [{"defect_class": "boundary_holes", "operation_name": "fill_small_holes", "risk_tier": "t1"}],
+            "steps": [],
+            "initial_metrics": {"mesh_integrity": 76.0},
+            "final_metrics": {"mesh_integrity": 82.0},
+        }
+    )
+    assert fp.proposal_list.count() == 1
+    assert "fill_small_holes" in fp.proposal_list.item(0).text()
+    assert "mesh_integrity" in fp.metrics_lbl.text()
+
     win.close()

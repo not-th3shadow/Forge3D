@@ -26,6 +26,7 @@ from forge3d.core.models import MeshStats
 from forge3d.project.manager import ProjectManager
 from forge3d.ui.widgets.generation_panel import GenerationPanel
 from forge3d.ui.widgets.inspection_panel import InspectionPanel
+from forge3d.ui.widgets.refine_panel import RefinePanel
 
 
 class RightPanel(QFrame):
@@ -52,9 +53,11 @@ class RightPanel(QFrame):
         self.generation_panel = GenerationPanel(self.settings)
         self.inspection_panel = InspectionPanel()
         self.inspection_panel.inspect_blender_clicked.connect(self.inspect_blender_clicked.emit)
+        self.refine_panel = RefinePanel()
         self.tabs.addTab(self.generation_panel, "Generate")
         self.tabs.addTab(self._build_workflow_tab(), "Blender")
         self.tabs.addTab(self.inspection_panel, "Inspect")
+        self.tabs.addTab(self.refine_panel, "Refine")
         self.tabs.addTab(self._build_assistant_tab(), "Agent")
         # Legacy attribute aliases for backwards compatibility
         self._stat_labels = self.inspection_panel._stat_labels

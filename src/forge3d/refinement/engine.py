@@ -67,6 +67,14 @@ from forge3d.refinement.transaction import (
 
 logger = logging.getLogger(__name__)
 
+
+def _stop_status(cancel_event: threading.Event | None, emergency_event: threading.Event | None) -> str | None:
+    """Milestone 4D stop semantics: emergency outranks cooperative cancel at any check point."""
+    if cancel_event is not None and cancel_event.is_set():
+        return "emergency_stopped" if emergency_event is not None and emergency_event.is_set() else "cancelled"
+    return None
+
+
 # Deterministic ordering: T0 hygiene -> T1 guarded cleanup -> T2 controlled boolean proof -> T2 silhouette deformation
 _DEFECT_PRIORITY_ORDER: dict[str, int] = {
     "degenerate_triangles": 1,
@@ -465,6 +473,8 @@ class RefinementEngine:
         advisory_ai_findings: list[InspectionFinding] | None = None,
         immutable_dirs: list[Path] | None = None,
         cancel_event: threading.Event | None = None,
+        pause_event: threading.Event | None = None,
+        emergency_event: threading.Event | None = None,
         skip_renders_when_no_refs: bool = True,
         force_skip_renders: bool = False,
         human_approved_ops: set[str] | None = None,
@@ -562,10 +572,27 @@ class RefinementEngine:
                 if elapsed >= self.budget.max_wall_seconds:
                     summary.notes.append(f"Wall-time budget reached ({elapsed:.1f}s).")
                     break
-                if cancel_event is not None and cancel_event.is_set():
-                    summary.status = "cancelled"
-                    summary.notes.append("Cancelled by user.")
+                stop_status = _stop_status(cancel_event, emergency_event)
+                if stop_status:
+                    summary.status = stop_status
+                    summary.notes.append(
+                        "Emergency stop — Forge3D-owned Blender PIDs terminated." if stop_status == "emergency_stopped"
+                        else "Cancelled by user."
+                    )
                     break
+                # Milestone 4D Pause: wait between steps only — never interrupts a running transaction.
+                if pause_event is not None and pause_event.is_set():
+                    summary.notes.append("Paused by user — waiting between steps.")
+                    while pause_event is not None and pause_event.is_set() and not (cancel_event is not None and cancel_event.is_set()):
+                        time.sleep(0.25)
+                    if pause_event.is_set():
+                        summary.notes.append("Cancelled during pause.")
+                    else:
+                        summary.notes.append("Resumed after pause.")
+                    post_pause_stop = _stop_status(cancel_event, emergency_event)
+                    if post_pause_stop:
+                        summary.status = post_pause_stop
+                        break
 
                 # Prioritize actionable clusters deterministically; suppress redundant excess_silhouette overlapping a filled_opening
                 opening_boxes = [
@@ -596,8 +623,9 @@ class RefinementEngine:
                 )
                 ran_any = False
                 for cls in candidates:
-                    if cancel_event is not None and cancel_event.is_set():
-                        summary.status = "cancelled"
+                    inner_stop = _stop_status(cancel_event, emergency_event)
+                    if inner_stop:
+                        summary.status = inner_stop
                         break
                     # Key on defect_class + side + view so recomputed cluster IDs don't loop infinitely
                     stable_key = f"{cls.defect_class}:{cls.primary_view}:{cls.anatomical_side}"

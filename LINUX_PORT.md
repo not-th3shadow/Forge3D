@@ -29,6 +29,7 @@ Verified on: CachyOS (kernel 6.x, Wayland), Blender 5.3.1, CPython 3.13.18 via u
 | 16 | `scripts/phase4_sculpt_agent.py` | Headless Phase 4 driver: launches Forge3D-owned background Blender, imports the target mesh, runs the agent with tunables, exports the corrected GLB + JSON run summary. Plus a `-m blender` integration check for the sculpt brushes. |
 | 17 | `src/forge3d/agent/sculpt_agent.py`, `scripts/phase4_sculpt_agent.py` | **Phase 3E → Phase 4 handoff**: `SculptAgentConfig.vision_findings` injects VLM-sourced findings (stable ids) into the geometry target pool; an injected finding accepted with improvement is treated as addressed. Driver `--vision-report` loads a persisted inspection report and injects its `AI_VISUAL_INFERENCE` findings. |
 | 18 | `src/forge3d/ui/sculpt_worker.py`, `ui/main_window.py`, `ui/widgets/inspection_panel.py` | **In-app autonomous sculpt**: `SculptAgentWorker` QThread (own background Blender, live status signal, cancel event) + "Autonomous Sculpt (Phase 4)" button on the inspection panel; AI findings from the current report are injected as targets. Cancel cancels whichever active job is running. |
+| 19 | `scripts/run_vision_handoff_validation.py` | **Handoff validation sweep**: headless Phase 3E hybrid inspection (local Qwen3-VL, spawn-mode llama-server) → `--vision-report` handoff into the Phase 4 agent → summary JSON with per-iteration VLM targeting verdict. |
 
 ## Setup (Linux)
 
@@ -129,6 +130,23 @@ verts, floater islands): iteration 1 smoothed real artifacts (Mesh Integrity +3.
 +20.0), later over-smoothing attempts regressed integrity and were reverted via checkpoint, then
 the region-level stall counter excluded the Global findings and the loop converged on
 `no_actionable_defects` in 4 iterations / ~40 s — no iteration cap burned.
+
+### Live handoff validation sweep
+
+`scripts/run_vision_handoff_validation.py` runs the whole chain headlessly against an existing
+project: Phase 3E `standard_hybrid` inspection (geometry + reference comparison + local Qwen3-VL
+hybrid fusion, backend supervising its own llama-server) → report JSON → Phase 4 driver with
+`--vision-report` → summary JSON (vision status, finding source counts, whether any agent iteration
+targeted an injected VLM finding id). Stop the Qwen4 harness server (`llamaqwen -stop`) first —
+the vision model needs its ~9 GB.
+
+Validated live on Drake_Test (2026-12-26): inspection completed in 278 s with `vision_status=completed`,
+producing 12 findings (7 measured geometry + **5 AI visual inference**). The Phase 4 run then targeted
+two injected VLM findings first thing — `fnd_44b52a67383b` (Upper Structure/Crown FRONT, HIGH) and
+`fnd_7665e4f68fe7` (Primary Body Structure RIGHT, HIGH), both accepted with `smooth_region` — before
+cycling into geometry findings; 4 accepted / 2 reverted across 6 iterations. The remaining three VLM
+findings were lower-priority (MEDIUM count mismatches) and never out-ranked the fresh geometry pool.
+Handoff confirmed: VLM-sourced aesthetic defects now ride into the agent's target pool with stable ids.
 
 ## Non-goals / untouched Windows assumptions
 

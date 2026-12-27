@@ -131,6 +131,7 @@ class RegionalReconstructionEngine:
         self.project = project
         self.blender_executable = blender_executable
         self.params = params or GenerationParams(model_id=model_entry.model_id)
+        self._mesh_import_into: Any | None = None
 
     # --- planning -------------------------------------------------------------
 
@@ -177,14 +178,22 @@ class RegionalReconstructionEngine:
                 model_loaded = True
 
             bridge = self._ensure_bridge()
+            if self._mesh_import_into is not bridge:
+                # The engine owns a private factory-startup Blender scene — the primary asset must be
+                # imported there or stitch_component has no target to union onto.
+                summary.notes.append(f"Importing primary mesh into the reconstruction scene: {Path(mesh_path).name}")
+                bridge.execute_tool("import_model", {"path": str(mesh_path)})
+                self._mesh_import_into = bridge
             for idx, cand in enumerate(candidates):
                 if cancel_event is not None and cancel_event.is_set():
                     summary.status = "cancelled"
                     summary.notes.append("Cancelled between candidates.")
                     break
+                t_cand = time.monotonic()
                 result = self._run_candidate(
                     cand, bridge=bridge, stitch=stitch, overlap_scale=overlap_scale, seed=seed + idx
                 )
+                result.wall_seconds = round(time.monotonic() - t_cand, 2)
                 summary.results.append(result)
                 if result.status == "stitched":
                     summary.stitched_components += 1
@@ -226,7 +235,6 @@ class RegionalReconstructionEngine:
         overlap_scale: float,
         seed: int,
     ) -> ComponentReconstructionResult:
-        t0 = time.monotonic()
         result = ComponentReconstructionResult(
             candidate_id=cand.candidate_id, region_id=cand.region_id, label=cand.label
         )
@@ -326,7 +334,6 @@ class RegionalReconstructionEngine:
         result.component_object_name = str(stitch_res.get("object_name", f"Forge3D_Component_{cand.candidate_id}"))
         result.metrics_after = dict(stitch_res.get("stats", {}) or {})
         result.notes.append("Stitched via boolean union + seam cleanup.")
-        result.wall_seconds = time.monotonic() - t0
         return result
 
     # --- helpers --------------------------------------------------------------------

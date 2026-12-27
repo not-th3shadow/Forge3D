@@ -311,7 +311,7 @@ class GenerationPanel(QWidget):
 
     def refresh_models(self) -> None:
         prev = self.model_combo.currentData()
-        svc = ModelManagerService(Path(self.settings.models_dir))
+        svc = ModelManagerService(self.settings.resolve_models_dir())
         self._models = [m for m in svc.list_models() if m.installable_in_phase2]
         self.model_combo.blockSignals(True)
         self.model_combo.clear()

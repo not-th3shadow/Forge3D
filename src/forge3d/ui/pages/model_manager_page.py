@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QDesktopServices
@@ -141,7 +140,7 @@ class ModelManagerPage(QWidget):
         self.refresh()
 
     def _service(self) -> ModelManagerService:
-        return ModelManagerService(Path(self.settings.models_dir))
+        return ModelManagerService(self.settings.resolve_models_dir())
 
     def _selected_entry(self) -> LocalModelEntry | None:
         row = self.table.currentRow()
@@ -266,7 +265,7 @@ class ModelManagerPage(QWidget):
         self.dl_progress.setValue(0)
         self.dl_progress.setVisible(True)
 
-        self._dl_worker = ModelDownloadWorker(e, Path(self.settings.models_dir), parent=self)
+        self._dl_worker = ModelDownloadWorker(e, self.settings.resolve_models_dir(), parent=self)
         self._dl_worker.progress_changed.connect(self._on_dl_progress)
         self._dl_worker.finished_result.connect(self._on_dl_finished)
         self._dl_worker.start()
@@ -351,7 +350,7 @@ class ModelManagerPage(QWidget):
         ans = QMessageBox.question(
             self,
             "Remove Model Files",
-            f"Delete all local files for '{e.display_name}' from:\n{e.model_dir(Path(self.settings.models_dir))}?",
+            f"Delete all local files for '{e.display_name}' from:\n{e.model_dir(self.settings.resolve_models_dir())}?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -365,7 +364,7 @@ class ModelManagerPage(QWidget):
 
     def _on_open_dir(self) -> None:
         e = self._selected_entry()
-        target = e.model_dir(Path(self.settings.models_dir)) if e else Path(self.settings.models_dir)
+        target = e.model_dir(self.settings.resolve_models_dir()) if e else self.settings.resolve_models_dir()
         target.mkdir(parents=True, exist_ok=True)
         if os.name == "nt":
             os.startfile(str(target))  # type: ignore[attr-defined]

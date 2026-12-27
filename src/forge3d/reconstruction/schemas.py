@@ -60,6 +60,7 @@ class RegionalReconstructionSummary(BaseModel):
     project_name: str = ""
     mesh_path: str = ""
     original_sha256: str = ""
+    stitched_mesh_path: str = ""  # exported union result (versioned per run; empty when nothing stitched/exported)
     status: str = "running"  # running, completed, partial, failed, cancelled
     total_components: int = 0
     stitched_components: int = 0

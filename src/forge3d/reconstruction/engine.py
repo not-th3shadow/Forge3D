@@ -203,6 +203,22 @@ class RegionalReconstructionEngine:
                     summary.failed_components += 1
                 self._persist(summary)
 
+            # Export the stitched scene back to disk — the unions live only in the engine's private
+            # Blender scene until now; the versioned-per-run GLB is what the UI/viewport loads.
+            if summary.stitched_components > 0:
+                out_dir = self.project.root_dir / "meshes" / "reconstructed"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                stitched_path = out_dir / f"{summary.run_id}_stitched.glb"
+                try:
+                    bridge.execute_tool("export_glb", {"path": str(stitched_path), "apply_modifiers": True})
+                    if stitched_path.exists():
+                        summary.stitched_mesh_path = str(stitched_path)
+                        summary.notes.append(f"Stitched mesh exported to {stitched_path.relative_to(self.project.root_dir)}")
+                    else:
+                        summary.notes.append("Stitched scene export produced no file.")
+                except Exception:
+                    logger.warning("Stitched scene export failed", exc_info=True)
+
             if not any(r.status in ("stitched", "generated_unattached") for r in summary.results):
                 summary.status = "failed" if summary.total_components else "completed"
             elif summary.stitched_components + summary.unattached_components == summary.total_components:

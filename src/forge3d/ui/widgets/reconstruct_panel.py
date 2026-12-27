@@ -8,6 +8,7 @@ displays state.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
@@ -227,11 +228,14 @@ class ReconstructPanel(QWidget):
         return list(self._candidates)
 
     def set_summary(self, summary: dict[str, Any]) -> None:
+        stitched = str(summary.get("stitched_mesh_path") or "")
+        export_line = f"<br>Exported: <code>{Path(stitched).name}</code>" if stitched else ""
         self.summary_lbl.setText(
             f"<b>Run {summary.get('run_id', '?')}</b> — status: {summary.get('status', '?')}<br>"
             f"Stitched {summary.get('stitched_components', 0)} · unattached "
             f"{summary.get('unattached_components', 0)} · failed {summary.get('failed_components', 0)} of "
             f"{summary.get('total_components', 0)} · {float(summary.get('wall_seconds', 0)):.1f}s"
+            f"{export_line}"
         )
         self.result_list.clear()
         for res in summary.get("results") or []:

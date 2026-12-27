@@ -251,14 +251,18 @@ def main() -> int:
     wall = time.monotonic() - t0
 
     # --- 4. summary --------------------------------------------------------------------
-    post_sha = compute_file_sha256(mesh_path)
+    # The unions live in the engine's private Blender scene until exported; hash the stitched
+    # export when present (that is the result artifact), else fall back to the source mesh.
+    result_mesh = Path(summary.stitched_mesh_path) if summary.stitched_mesh_path else mesh_path
+    post_sha = compute_file_sha256(result_mesh) if result_mesh.exists() else ""
     payload = summary.model_dump(mode="json")
     payload["sweep"] = {
         "project_dir": str(project.root_dir),
         "mesh_name": mesh_path.name,
+        "result_mesh": str(result_mesh),
         "pre_mesh_sha256": pre_sha,
         "post_mesh_sha256": post_sha,
-        "mesh_mutated": pre_sha != post_sha,
+        "mesh_mutated": bool(post_sha) and pre_sha != post_sha,
         "wall_seconds_sweep": round(wall, 1),
         "max_components": args.max_components,
         "stitch": not args.no_stitch,
@@ -275,7 +279,11 @@ def main() -> int:
     )
     for res in summary.results:
         print(f"    - [{res.status}] {res.label} ({res.wall_seconds:.1f}s) {'; '.join(res.notes)}", flush=True)
-    print(f"[4.5] mesh mutated: {pre_sha != post_sha} | report: {args.report_out}", flush=True)
+    print(
+        f"[4.5] stitched export: {summary.stitched_mesh_path or '—'} | mesh mutated: "
+        f"{payload['sweep']['mesh_mutated']} | report: {args.report_out}",
+        flush=True,
+    )
     return 0 if summary.status in ("completed", "partial") else 1
 
 

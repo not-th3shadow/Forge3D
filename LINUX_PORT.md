@@ -30,6 +30,10 @@ Verified on: CachyOS (kernel 6.x, Wayland), Blender 5.3.1, CPython 3.13.18 via u
 | 17 | `src/forge3d/agent/sculpt_agent.py`, `scripts/phase4_sculpt_agent.py` | **Phase 3E → Phase 4 handoff**: `SculptAgentConfig.vision_findings` injects VLM-sourced findings (stable ids) into the geometry target pool; an injected finding accepted with improvement is treated as addressed. Driver `--vision-report` loads a persisted inspection report and injects its `AI_VISUAL_INFERENCE` findings. |
 | 18 | `src/forge3d/ui/sculpt_worker.py`, `ui/main_window.py`, `ui/widgets/inspection_panel.py` | **In-app autonomous sculpt**: `SculptAgentWorker` QThread (own background Blender, live status signal, cancel event) + "Autonomous Sculpt (Phase 4)" button on the inspection panel; AI findings from the current report are injected as targets. Cancel cancels whichever active job is running. |
 | 19 | `scripts/run_vision_handoff_validation.py` | **Handoff validation sweep**: headless Phase 3E hybrid inspection (local Qwen3-VL, spawn-mode llama-server) → `--vision-report` handoff into the Phase 4 agent → summary JSON with per-iteration VLM targeting verdict. |
+| 20 | `src/forge3d/reconstruction/`, `core/database.py` | **Phase 4.5 regional reconstruction core**: `RegionalReconstructionEngine` (plain library class — no Qt) that plans candidates from inspection regions, generates a component per candidate via the Hunyuan worker, aligns it onto the source mesh (`compute_alignment`, glTF Y-up → Blender Z-up), boolean-unions + seam-cleans it in a private background Blender scene, and exports the stitched GLB; `regional_refs.py` crops croppable reference views per region; `reconstruction_runs` SQLite table with summary JSON. |
+| 21 | `blender_addon/forge3d_bridge/repair_ops.py`, `tool_executor.py`, `tools/registry.py` | **`stitch_component` addon op**: imports the generated component GLB, aligns it (bounds-matched scale + offset baked into local mesh data), boolean-union onto the primary mesh with pre-union target-bounds capture for a seam-cleanup guard (residual fragments removed only where the union actually cut geometry), welds split corners on closed meshes, and auto-selects the largest non-component mesh by AABB volume as the stitch target. |
+| 22 | `ui/reconstruction_worker.py`, `ui/widgets/reconstruct_panel.py`, `ui/main_window.py` | **Reconstruct tab**: `ReconstructionWorker` QThread wrapping the engine (status/succeeded/failed signals, cancel between candidates only — never mid-generation) + "Reconstruct" right-panel widget (model combo, options, candidate list, plan-from-inspection, run/cancel + summary with stitched-export path). |
+| 23 | `scripts/run_phase45_validation.py` | **Phase 4.5 validation sweep**: headless driver that reuses the newest saved inspection report that actually yields candidates, filters whole-view regions via `--max-region-coverage`, plans regional candidates, runs the engine live (Hunyuan generation + stitch), and writes a summary JSON with pre/post mesh hashes. |
 
 ## Setup (Linux)
 
@@ -174,6 +178,34 @@ Four commits complete Milestone 4D on Linux:
 
 Reference-box results: **126 passed** fast unit selection, 3 offscreen UI smoke (+2 real-desktop
 skips), **4/4 real-GPU desktop validations**, full Milestone 4D suite green in ~7 s for the 4D test.
+
+### Phase 4.5 — regional reconstruction & component integration
+
+`scripts/run_phase45_validation.py` drives the whole Phase 4.5 chain headlessly against an existing
+project: pick the newest saved inspection report that actually yields candidates (mere regions are not
+enough — geometry-only runs save unflagged band regions), filter whole-view regions with
+`--max-region-coverage` (default 0.5 — asset-wide regeneration is not regional reconstruction), plan
+croppable-reference candidates, then run the `RegionalReconstructionEngine`: per candidate, generate a
+component via the isolated Hunyuan worker, align it onto the source mesh (`compute_alignment` converts
+component bounds through the glTF Y-up → Blender Z-up rotation before computing scale/offset), and
+boolean-union + seam-clean it in the engine's **private factory-startup Blender scene** — which is why
+the engine imports the primary mesh into that scene once per bridge instance (a live connected session
+that already holds the mesh skips re-import). When anything stitched, the scene is exported back to
+`meshes/reconstructed/<run_id>_stitched.glb`; the sweep hashes the export when present. Stop the Qwen4
+harness server (`llamaqwen -stop`) first — Hunyuan needs its ~9 GB (the backend supervises its own
+llama-server on a free port in spawn mode).
+
+Live run on Drake_Test (2026-12-26, 384k-tri marching-cubes mesh): the sweep reused handoff report
+`insp_b7c3f2301af1`, kept **2 truly local candidates** (*Front Hardware & Surface Detail* front view,
+*CV Discrepancy cv1 (lower_anatomical_right)* right view) and dropped 4 whole-view regions (coverage
+0.78–0.91). Dance #1 exposed a real gap — generation worked but both stitches failed with *"No primary
+mesh object found to stitch onto"* because the engine's private scene had no mesh; fixed in Patch 4b
+(`b47b4c3`). Dance #2 verdict: **status=completed, 2/2 stitched** in 114.9 s wall (33.6 s + 36.7 s per
+component), plausible per-axis scales applied, checkpoint rollbacks armed, and the union provably fused
+into the scene mesh — vertex count grew 357k → **524k** after the second union (`geometry_0`).
+
+Reference results: **12 Phase 4.5 tests** (10 unit + 2 Blender integration) green, full fast unit
+selection 148 passed / 1 skipped, offscreen UI smoke green.
 
 ## Non-goals / untouched Windows assumptions
 

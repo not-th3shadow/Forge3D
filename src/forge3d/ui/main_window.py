@@ -1512,10 +1512,13 @@ class MainWindow(QMainWindow):
         panel = self.right_panel.recon_panel
         panel.set_running(False)
         panel.set_summary(summary)
+        stitched_path = str(summary.get("stitched_mesh_path") or "")
         msg = (
             f"Reconstruction finished ({summary.get('status')}): "
             f"{summary.get('stitched_components', 0)}/{summary.get('total_components', 0)} components stitched."
         )
+        if stitched_path:
+            msg += f"\nStitched mesh exported to:\n{Path(stitched_path).name}"
         panel.append_status(msg)
         QMessageBox.information(self, "Regional Reconstruction Complete", msg)
 

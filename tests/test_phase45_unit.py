@@ -222,6 +222,7 @@ class _FakeBridge:
         self.stitch_calls: list[dict] = []
         self.restores: list[str] = []
         self.imports: list[str] = []
+        self.exports: list[str] = []
 
     def save_checkpoint(self, project, label, step_name=""):
         self.checkpoints.append(label)
@@ -235,6 +236,12 @@ class _FakeBridge:
         if name == "import_model":
             self.imports.append(str(payload.get("path", "")))
             return {"imported_path": str(payload.get("path", "")), "stats": {}}
+        if name == "export_glb":
+            path = Path(str(payload.get("path", "")))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"glb-ish stitched")  # materialize so the engine records stitched_mesh_path
+            self.exports.append(str(path))
+            return {"exported_path": str(path), "stats": {}}
         self.stitch_calls.append(payload)
         if payload.get("object_label") == "rcand_fail":
             raise RuntimeError("boolean union exploded")
@@ -283,6 +290,9 @@ def test_engine_stitches_candidate_with_region_bounds(engine_env):
     assert len(env.bridge.checkpoints) == 1  # pre-stitch checkpoint taken
     assert len(env.bridge.stitch_calls) == 1
     assert env.bridge.imports == [str(env.mesh)]  # primary mesh imported into the private scene once
+    assert len(env.bridge.exports) == 1  # stitched scene exported back to disk once
+    assert summary.stitched_mesh_path.endswith("_stitched.glb")
+    assert Path(summary.stitched_mesh_path).exists()
     assert env.backend.loaded and env.backend.unloaded
 
     row = env.project.db.get_reconstruction_run(summary.run_id)

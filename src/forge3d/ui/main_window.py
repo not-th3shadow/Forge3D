@@ -555,7 +555,7 @@ class MainWindow(QMainWindow):
 
     # --- Project Lifecycle ---
     def new_project(self) -> None:
-        dlg = NewProjectDialog(self.settings.resolve_projects_dir(), self)
+        dlg = NewProjectDialog(str(self.settings.resolve_projects_dir()), self)
         if not dlg.exec():
             return
         try:
@@ -571,7 +571,7 @@ class MainWindow(QMainWindow):
             self._show_error("Could Not Create Project", exc)
 
     def open_project(self) -> None:
-        start = self.settings.resolve_projects_dir() if Path(self.settings.resolve_projects_dir()).exists() else ""
+        start = str(self.settings.resolve_projects_dir()) if Path(self.settings.resolve_projects_dir()).exists() else ""
         folder = QFileDialog.getExistingDirectory(self, "Open Forge3D Project Folder", start)
         if not folder:
             return
@@ -1101,7 +1101,7 @@ class MainWindow(QMainWindow):
 
     # --- Model Import / Export ---
     def import_model_dialog(self) -> None:
-        start = self.settings.resolve_export_dir() if Path(self.settings.resolve_export_dir()).exists() else ""
+        start = str(self.settings.resolve_export_dir()) if Path(self.settings.resolve_export_dir()).exists() else ""
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Import 3D Model",

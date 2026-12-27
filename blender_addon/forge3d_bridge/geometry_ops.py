@@ -242,6 +242,66 @@ def reset_scene() -> dict[str, Any]:
     return {"cleared": True, **inspect_scene_mesh_stats()}
 
 
+def fingerprint_mesh() -> dict[str, Any]:
+    """Deterministic geometry fingerprint of every mesh object in the scene.
+
+    Used by Milestone 4D manual-edit detection: the desktop side compares this digest against the
+    last accepted refinement SHA to tell artist edits apart from engine output. Per-object digests
+    are sorted by name so vertex ordering within a mesh cannot change the result.
+    """
+    import hashlib
+
+    meshes = get_mesh_objects()
+    per_object: dict[str, str] = {}
+    total_verts = 0
+    total_tris = 0
+    for obj in sorted(meshes, key=lambda o: o.name):
+        h = hashlib.sha256()
+        n_verts = 0
+        n_tris = 0
+        me = obj.to_mesh() if obj.mode == "EDITED" else None
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(me if me is not None else obj.data)
+            for v in bm.verts:
+                h.update(v.co.hex())
+            n_verts = len(bm.verts)
+            n_tris = len(bm.faces)
+        finally:
+            bm.free()
+            if me is not None:
+                obj.to_mesh_clear()
+        per_object[obj.name] = h.hexdigest()
+        total_verts += n_verts
+        total_tris += n_tris
+    combined = hashlib.sha256()
+    for name in sorted(per_object):
+        combined.update(name.encode("utf-8"))
+        combined.update(bytes.fromhex(per_object[name]))
+    return {
+        "fingerprint": combined.hexdigest(),
+        "object_count": len(meshes),
+        "vertex_count": total_verts,
+        "triangle_count": total_tris,
+        "per_object": per_object,
+    }
+
+
+def find_refined_objects() -> dict[str, Any]:
+    """Locate or create the persistent ``Forge3D_Refined`` object (Milestone 4D Live sync).
+
+    Engine output is re-imported under this name so a live session can always tell which geometry
+    came from refinement. Existing objects are never renamed away — only an empty scene gets one.
+    """
+    existing = bpy.data.objects.get("Forge3D_Refined")
+    if existing is not None:
+        return {"name": existing.name, "created": False, "object_type": existing.type}
+    mesh = bpy.data.meshes.new("Forge3D_Refined_Mesh")
+    obj = bpy.data.objects.new("Forge3D_Refined", mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    return {"name": obj.name, "created": True, "object_type": obj.type}
+
+
 def export_glb(path: str, apply_modifiers: bool = True, export_normals: bool = True) -> dict[str, Any]:
     out = Path(path).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)

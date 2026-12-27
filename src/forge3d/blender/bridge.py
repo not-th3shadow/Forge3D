@@ -152,6 +152,40 @@ class BlenderBridge:
             {"path": checkpoint.blend_path, "preview_glb_path": preview},
         )
 
+    # --- Milestone 4D Live Blender Sync --------------------------------------
+
+    def sync_after_run(
+        self, accepted_glb: str | Path, rename_refined: bool = True
+    ) -> dict[str, Any]:
+        """Re-import the engine's accepted mesh into a connected (live) session.
+
+        The previous ``Forge3D_Refined`` object is removed first so repeated runs replace rather than
+        accumulate; ``find_refined_objects`` then guarantees the persistent name exists even if the
+        import produced nothing. Returns the import result plus the fingerprint of what landed.
+        """
+        self.execute_tool("select_all", {}, timeout=30.0)
+        try:
+            self.execute_tool("delete_selected", {}, timeout=30.0)
+        except Exception:
+            pass
+        import_result = self.execute_tool(
+            "import_model", {"path": str(accepted_glb)}, timeout=180.0
+        )
+        if rename_refined:
+            self.execute_tool("find_refined_objects", {}, timeout=30.0)
+        fingerprint = self.fingerprint_mesh()
+        return {**import_result, "fingerprint": fingerprint.get("fingerprint", "")}
+
+    def fingerprint_mesh(self) -> dict[str, Any]:
+        """Deterministic geometry fingerprint of the live session's meshes (manual-edit detector)."""
+        result = self.execute_tool("fingerprint_mesh", {}, timeout=60.0)
+        return result if isinstance(result, dict) else {"raw": result}
+
+    def find_refined_objects(self) -> dict[str, Any]:
+        """Locate or create the persistent ``Forge3D_Refined`` object in the live session."""
+        result = self.execute_tool("find_refined_objects", {}, timeout=30.0)
+        return result if isinstance(result, dict) else {"raw": result}
+
     def switch_mode(
         self,
         target_mode: BlenderMode,

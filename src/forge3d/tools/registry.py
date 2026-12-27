@@ -411,6 +411,18 @@ def build_default_tool_registry() -> ToolRegistry:
             params_model=EmptyParams,
         ),
         ToolDefinition(
+            name="fingerprint_mesh",
+            category=ToolCategory.INSPECTION,
+            description="Deterministic SHA-256 geometry fingerprint of every mesh object (Milestone 4D manual-edit detection).",
+            params_model=EmptyParams,
+        ),
+        ToolDefinition(
+            name="find_refined_objects",
+            category=ToolCategory.PROJECT,
+            description="Locate or create the persistent Forge3D_Refined object holding engine-refined geometry.",
+            params_model=EmptyParams,
+        ),
+        ToolDefinition(
             name="potion_step",
             category=ToolCategory.GEOMETRY,
             description="Execute step N (1..8) of the progressive Medieval Potion Bottle bmesh pipeline.",

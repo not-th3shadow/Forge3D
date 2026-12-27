@@ -91,6 +91,8 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "save_checkpoint": lambda p: geometry_ops.save_checkpoint(p["path"], p.get("preview_glb_path", "")),
     "restore_checkpoint": lambda p: geometry_ops.restore_checkpoint(p["path"], p.get("preview_glb_path", "")),
     "inspect_mesh": lambda p: geometry_ops.inspect_scene_mesh_stats(),
+    "fingerprint_mesh": lambda p: geometry_ops.fingerprint_mesh(),
+    "find_refined_objects": lambda p: geometry_ops.find_refined_objects(),
     "potion_step": lambda p: potion_bottle.execute_potion_step(
         int(p["step"]),
         p.get("preview_glb_path", ""),
